@@ -202,7 +202,13 @@ pub async fn library(session: &Session) -> Res<Vec<Item>> {
             break;
         }
     }
-    info!("biblioteca: {} listas ({} entradas saltadas)", out.len() - 1, skipped);
+    // Nombres que no vinieron en el rootlist: se piden a cada playlist.
+    for it in out.iter_mut().filter(|i| i.kind == Kind::Playlist && i.name == "(sin nombre)").take(200) {
+        if let Some(n) = playlist_name(session, &it.uri).await {
+            it.name = n;
+        }
+    }
+    info!("biblioteca: {} playlists ({} entradas saltadas)", out.len() - 1, skipped);
     Ok(out)
 }
 
@@ -244,9 +250,33 @@ async fn context_uris(session: &Session, uri: &str, max: usize) -> Res<Vec<Strin
 }
 
 pub async fn liked(session: &Session) -> Res<Vec<Item>> {
-    let uri = format!("spotify:user:{}:collection", session.username());
-    let uris = context_uris(session, &uri, 20_000).await?;
-    Ok(resolve_tracks(session, uris).await)
+    let user = session.username();
+    let mut last = String::new();
+    for uri in [
+        format!("spotify:user:{user}:collection"),
+        "spotify:collection:tracks".to_string(),
+        format!("spotify:user:{user}:collection:tracks"),
+    ] {
+        match context_uris(session, &uri, 20_000).await {
+            Ok(uris) if !uris.is_empty() => {
+                info!("me gusta: {} canciones vía {uri}", uris.len());
+                return Ok(resolve_tracks(session, uris).await);
+            }
+            Ok(_) => last = format!("{uri}: vacío"),
+            Err(e) => {
+                warn!("me gusta vía {uri}: {e}");
+                last = e;
+            }
+        }
+    }
+    Err(format!("no se pudieron cargar tus Me gusta ({last})"))
+}
+
+async fn playlist_name(session: &Session, uri: &str) -> Option<String> {
+    let id = SpotifyId::from_base62(uri.rsplit(':').next()?).ok()?;
+    let bytes = session.spclient().get_playlist(&id).await.ok()?;
+    let proto = SelectedListContentProto::parse_from_bytes(&bytes).ok()?;
+    proto.attributes.as_ref()?.name.clone().filter(|n| !n.is_empty())
 }
 
 pub async fn playlist(session: &Session, uri: &str) -> Res<Vec<Item>> {

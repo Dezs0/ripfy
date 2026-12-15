@@ -329,8 +329,8 @@ impl App {
         ui.list.clear();
         for it in &v.items {
             let tag = match it.kind {
-                Kind::Album => "[álbum] ",
-                Kind::Playlist => "[lista] ",
+                Kind::Album => "[Álbum] ",
+                Kind::Playlist if self.views.len() > 1 => "[Playlist] ",
                 _ => "",
             };
             let dur = if it.duration_ms > 0 { api::fmt_ms(it.duration_ms) } else { String::new() };
@@ -388,7 +388,7 @@ impl App {
                 self.spawn_load(it.name, false, |s| async move { api::liked(&s).await });
             }
             Kind::Playlist => {
-                self.status("Cargando lista...");
+                self.status("Cargando playlist...");
                 let uri = it.uri.clone();
                 self.spawn_load(it.name, false, move |s| async move { api::playlist(&s, &uri).await });
             }
@@ -748,7 +748,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     Button::builder().text("< Atrás").parent(p).build(&mut ui.btn_back)?;
     Button::builder().text("Iniciar sesión").parent(p).build(&mut ui.btn_login)?;
     TextInput::builder()
-        .placeholder_text(Some("Buscar canciones, álbumes o listas (Enter)"))
+        .placeholder_text(Some("Buscar canciones, álbumes o playlists (Enter)"))
         .parent(p)
         .build(&mut ui.search)?;
     Button::builder().text("Buscar").parent(p).build(&mut ui.btn_search)?;

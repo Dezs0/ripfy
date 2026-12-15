@@ -16,7 +16,7 @@ También hay un `ripfy.exe` suelto (portable) en cada release.
 
 ## Uso
 - Doble clic (o Enter) en una lista o álbum para abrirlo; en una canción para reproducirla. Retroceso o "< Atrás" para volver.
-- Escribe arriba y pulsa Enter para buscar canciones, álbumes y listas.
+- Escribe arriba y pulsa Enter para buscar canciones, álbumes y playlists.
 - Espacio pausa (con la lista seleccionada). Botones abajo: anterior, play/pausa, siguiente, -10 s, +10 s, aleatorio, repetir, portada y volumen.
 - **Teclas multimedia del teclado** (play/pausa, siguiente, anterior) funcionan aunque estés dentro de un juego.
 - "Portada" descarga la imagen solo al pulsarlo y la abre en el visor de Windows.
