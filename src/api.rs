@@ -7,8 +7,8 @@
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use bytes::Bytes;
-use librespot_core::{session::Session, spotify_uri::SpotifyUri};
-use librespot_metadata::{Album, Metadata, Playlist, Track, playlist::list::SelectedListContent};
+use librespot_core::{session::Session, spotify_id::SpotifyId, spotify_uri::SpotifyUri};
+use librespot_metadata::{Album, Metadata, Track};
 use librespot_protocol::{
     context_page::ContextPage,
     extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
@@ -163,33 +163,46 @@ pub async fn library(session: &Session) -> Res<Vec<Item>> {
         sub: String::new(),
         duration_ms: 0,
     }];
+    let me = session.username();
     let mut from = 0;
+    let mut skipped = 0;
     loop {
         let bytes = session.spclient().get_rootlist(from, Some(200)).await.map_err(es)?;
         let proto = SelectedListContentProto::parse_from_bytes(&bytes).map_err(es)?;
-        let list = SelectedListContent::try_from(&proto).map_err(es)?;
-        let items = &list.contents.items;
-        let metas = &list.contents.meta_items;
-        for (i, it) in items.iter().enumerate() {
-            if let SpotifyUri::Playlist { .. } = it.id {
-                let name = metas.get(i).map(|m| m.attributes.name.clone()).unwrap_or_default();
-                let owner = metas.get(i).map(|m| m.owner_username.clone()).unwrap_or_default();
-                let sub = if owner.is_empty() || owner == session.username() { String::new() } else { owner };
-                out.push(Item {
-                    kind: Kind::Playlist,
-                    uri: it.id.to_uri().unwrap_or_default(),
-                    name: if name.is_empty() { "(sin nombre)".into() } else { name },
-                    sub,
-                    duration_ms: 0,
-                });
+        let total = proto.length.unwrap_or(0).max(0) as usize;
+        let Some(c) = proto.contents.as_ref() else { break };
+        let aligned = c.meta_items.len() == c.items.len();
+        let mut pl_idx = 0;
+        for (i, it) in c.items.iter().enumerate() {
+            let uri = it.uri.clone().unwrap_or_default();
+            // Solo listas; las carpetas (start-group/end-group) y lo demás se saltan.
+            if !uri.starts_with("spotify:playlist:") && !uri.contains(":playlist:") {
+                skipped += 1;
+                continue;
             }
+            let meta = if aligned { c.meta_items.get(i) } else { c.meta_items.get(pl_idx) };
+            pl_idx += 1;
+            let name = meta
+                .and_then(|m| m.attributes.as_ref())
+                .and_then(|a| a.name.clone())
+                .unwrap_or_default();
+            let owner = meta.and_then(|m| m.owner_username.clone()).unwrap_or_default();
+            // Normalizar spotify:user:x:playlist:ID -> spotify:playlist:ID
+            let id = uri.rsplit(':').next().unwrap_or("").to_string();
+            out.push(Item {
+                kind: Kind::Playlist,
+                uri: format!("spotify:playlist:{id}"),
+                name: if name.is_empty() { "(sin nombre)".into() } else { name },
+                sub: if owner.is_empty() || owner == me { String::new() } else { owner },
+                duration_ms: 0,
+            });
         }
-        from += items.len();
-        if items.is_empty() || from >= list.length.max(0) as usize {
+        from += c.items.len();
+        if c.items.is_empty() || from >= total {
             break;
         }
     }
-    info!("biblioteca: {} listas", out.len() - 1);
+    info!("biblioteca: {} listas ({} entradas saltadas)", out.len() - 1, skipped);
     Ok(out)
 }
 
@@ -237,9 +250,15 @@ pub async fn liked(session: &Session) -> Res<Vec<Item>> {
 }
 
 pub async fn playlist(session: &Session, uri: &str) -> Res<Vec<Item>> {
-    let puri = SpotifyUri::from_uri(uri).map_err(es)?;
-    let pl = Playlist::get(session, &puri).await.map_err(es)?;
-    let uris: Vec<String> = pl.tracks().filter_map(|u| u.to_uri().ok()).collect();
+    let b62 = uri.rsplit(':').next().unwrap_or("");
+    let id = SpotifyId::from_base62(b62).map_err(|e| format!("lista {uri}: {e}"))?;
+    let bytes = session.spclient().get_playlist(&id).await.map_err(es)?;
+    let proto = SelectedListContentProto::parse_from_bytes(&bytes).map_err(es)?;
+    let uris: Vec<String> = proto
+        .contents
+        .as_ref()
+        .map(|c| c.items.iter().filter_map(|i| i.uri.clone()).collect())
+        .unwrap_or_default();
     Ok(resolve_tracks(session, uris).await)
 }
 
