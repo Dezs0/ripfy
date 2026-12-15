@@ -9,10 +9,16 @@ use std::{
 
 struct FileLog(Mutex<BufWriter<File>>);
 
+/// Se activa cuando Spotify niega la clave de audio (librespot no puede descifrar).
+pub static KEY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl log::Log for FileLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
         // Nuestro código y librespot a nivel info; el resto solo avisos y errores.
         let t = m.target();
+        if t.starts_with("symphonia") {
+            return m.level() <= log::Level::Error;
+        }
         if t.starts_with("ripfy") || t.starts_with("librespot") {
             m.level() <= log::Level::Info
         } else {
@@ -23,6 +29,9 @@ impl log::Log for FileLog {
     fn log(&self, r: &log::Record) {
         if !self.enabled(r.metadata()) {
             return;
+        }
+        if r.target().starts_with("librespot_core::audio_key") && r.level() <= log::Level::Error {
+            KEY_REFUSED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

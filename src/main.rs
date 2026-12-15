@@ -7,6 +7,7 @@
 mod api;
 mod log_file;
 mod settings;
+mod theme;
 
 static RECONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -213,7 +214,8 @@ struct Ui {
     btn_login: nwg::Button,
     lbl_vol: nwg::Label,
     vol: nwg::TrackBar,
-    status: nwg::StatusBar,
+    status: nwg::Label,
+    btn_theme: nwg::Button,
     notice: nwg::Notice,
     timer: nwg::AnimationTimer,
     embed: nwg::EmbedResource,
@@ -224,6 +226,7 @@ struct Ui {
     tm_play: nwg::MenuItem,
     tm_next: nwg::MenuItem,
     tm_to_tray: nwg::MenuItem,
+    tm_dark: nwg::MenuItem,
     tm_sep: nwg::MenuSeparator,
     tm_quit: nwg::MenuItem,
 }
@@ -256,11 +259,13 @@ struct App {
     rng: u64,
     loaded: bool,
     close_to_tray: bool,
+    load_at: Instant,
+    fast_ends: u32,
 }
 
 impl App {
     fn status(&self, s: &str) {
-        self.ui.status.set_text(0, s);
+        self.ui.status.set_text(s);
     }
 
     fn rand(&mut self, n: usize) -> usize {
@@ -409,6 +414,8 @@ impl App {
         self.qidx = i;
         match SpotifyUri::from_uri(&t.uri) {
             Ok(u) => {
+                log_file::KEY_REFUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+                self.load_at = Instant::now();
                 e.player.load(u, true, 0);
                 self.pos_ms = 0;
                 self.pos_at = Instant::now();
@@ -441,6 +448,31 @@ impl App {
         } else {
             None
         }
+    }
+
+    /// ¿Spotify negó el audio? (clave rechazada o pistas que "terminan" al instante).
+    /// En ese caso se detiene todo en vez de saltar canciones en bucle.
+    fn audio_refused(&mut self) -> bool {
+        let quick = self.load_at.elapsed() < Duration::from_secs(4) && !self.playing;
+        if quick {
+            self.fast_ends += 1;
+        } else {
+            self.fast_ends = 0;
+        }
+        let refused = log_file::KEY_REFUSED.load(std::sync::atomic::Ordering::SeqCst);
+        if refused || self.fast_ends >= 2 {
+            self.fast_ends = 0;
+            if let Some(e) = &self.engine {
+                e.player.stop();
+            }
+            self.playing = false;
+            self.loaded = false;
+            self.ui.timer.stop();
+            self.status("Spotify no entrega el audio a este reproductor para tu cuenta (clave de audio denegada). Hace falta el motor oficial (Soloist).");
+            log::error!("audio denegado por Spotify: se detiene la reproducción");
+            return true;
+        }
+        false
     }
 
     fn position(&self) -> u32 {
@@ -493,6 +525,14 @@ impl App {
         let v = self.ui.vol.pos().min(100) as u32;
         e.mixer.set_volume((v * u16::MAX as u32 / 100) as u16);
         self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
+    }
+
+    fn toggle_dark(&mut self) {
+        let dark = !theme::DARK.load(std::sync::atomic::Ordering::Relaxed);
+        settings::save_dark(dark);
+        if let Some(h) = self.ui.window.handle.hwnd() {
+            theme::apply(h, dark);
+        }
     }
 
     fn cycle_repeat(&mut self) {
@@ -584,6 +624,7 @@ impl App {
                     RECONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
                     self.status(&e);
                     self.ui.btn_login.set_visible(true);
+                    self.layout();
                     nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
                 }
                 Msg::Status(s) => self.status(&s),
@@ -640,6 +681,7 @@ impl App {
                 }
             }
             PlayerEvent::SessionDisconnected { .. } => self.reconnect(),
+            PlayerEvent::EndOfTrack { .. } if self.audio_refused() => {}
             PlayerEvent::EndOfTrack { .. } => match self.next_index(false) {
                 Some(j) => self.play_index(j),
                 None => {
@@ -648,6 +690,7 @@ impl App {
                     self.status("Fin de la cola");
                 }
             },
+            PlayerEvent::Unavailable { .. } if self.audio_refused() => {}
             PlayerEvent::Unavailable { .. } => {
                 self.status("Canción no disponible, saltando");
                 if let Some(j) = self.next_index(true) {
@@ -673,9 +716,11 @@ impl App {
         ui.btn_lib.set_size(90, bh as u32);
         ui.btn_back.set_position(m + 94, m);
         ui.btn_back.set_size(70, bh as u32);
-        ui.btn_login.set_position(m + 168, m);
+        ui.btn_theme.set_position(m + 168, m);
+        ui.btn_theme.set_size(60, bh as u32);
+        ui.btn_login.set_position(m + 232, m);
         ui.btn_login.set_size(100, bh as u32);
-        let sx = m + 272;
+        let sx = if ui.btn_login.visible() { m + 336 } else { m + 232 };
         ui.search.set_position(sx, m + 1);
         ui.search.set_size((w - sx - 96).max(50) as u32, (bh - 2) as u32);
         ui.btn_search.set_position(w - 90, m);
@@ -721,6 +766,8 @@ impl App {
         ui.lbl_vol.set_size(66, (bh - 6) as u32);
         ui.vol.set_position(vx, cy);
         ui.vol.set_size(160, bh as u32);
+        ui.status.set_position(m, h - sb + 2);
+        ui.status.set_size((w - 2 * m).max(50) as u32, (sb - 4) as u32);
     }
 }
 
@@ -782,7 +829,8 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
         .pos(Some(70))
         .parent(p)
         .build(&mut ui.vol)?;
-    nwg::StatusBar::builder().text("Iniciando...").parent(p).build(&mut ui.status)?;
+    nwg::Label::builder().text("Iniciando...").parent(p).build(&mut ui.status)?;
+    Button::builder().text("Tema").parent(p).build(&mut ui.btn_theme)?;
     nwg::Notice::builder().parent(p).build(&mut ui.notice)?;
     ui.embed = nwg::EmbedResource::load(None)?;
     if let Some(i) = ui.embed.icon(1, Some((32, 32))) {
@@ -801,6 +849,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     nwg::MenuItem::builder().text("Play / Pausa").parent(m).build(&mut ui.tm_play)?;
     nwg::MenuItem::builder().text("Siguiente").parent(m).build(&mut ui.tm_next)?;
     nwg::MenuItem::builder().text("Cerrar con X = minimizar a la bandeja").parent(m).build(&mut ui.tm_to_tray)?;
+    nwg::MenuItem::builder().text("Modo oscuro").parent(m).build(&mut ui.tm_dark)?;
     nwg::MenuSeparator::builder().parent(m).build(&mut ui.tm_sep)?;
     nwg::MenuItem::builder().text("Salir").parent(m).build(&mut ui.tm_quit)?;
     nwg::AnimationTimer::builder()
@@ -885,6 +934,8 @@ fn main() {
         rng: seed(),
         loaded: false,
         close_to_tray: settings::close_to_tray(),
+        load_at: Instant::now(),
+        fast_ends: 0,
     }));
     app.borrow().layout();
     register_media_keys(&ui.window);
@@ -908,6 +959,7 @@ fn main() {
             }
             E::OnContextMenu if h == ui.tray.handle => {
                 ui.tm_to_tray.set_checked(app.close_to_tray);
+                ui.tm_dark.set_checked(theme::DARK.load(std::sync::atomic::Ordering::Relaxed));
                 let (x, y) = nwg::GlobalCursor::position();
                 ui.tray_menu.popup(x, y);
             }
@@ -924,6 +976,8 @@ fn main() {
                 } else if h == ui.tm_to_tray.handle {
                     app.close_to_tray = !app.close_to_tray;
                     settings::save_close_to_tray(app.close_to_tray);
+                } else if h == ui.tm_dark.handle {
+                    app.toggle_dark();
                 } else if h == ui.tm_quit.handle {
                     nwg::stop_thread_dispatch();
                 }
@@ -963,6 +1017,8 @@ fn main() {
                     app.seek_rel(10_000);
                 } else if h == ui.btn_repeat.handle {
                     app.cycle_repeat();
+                } else if h == ui.btn_theme.handle {
+                    app.toggle_dark();
                 } else if h == ui.btn_cover.handle {
                     app.cover();
                 } else if h == ui.btn_login.handle {
@@ -976,7 +1032,10 @@ fn main() {
     });
 
     let a = app.clone();
-    let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x10001, move |_, msg, w, _| {
+    let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x10001, move |hwnd, msg, w, l| {
+        if let Some(r) = theme::on_msg(hwnd, msg, w, l) {
+            return Some(r);
+        }
         if msg == winapi::um::winuser::WM_HOTKEY {
             if let Ok(mut app) = a.try_borrow_mut() {
                 match w as i32 {
@@ -991,6 +1050,9 @@ fn main() {
         None
     });
 
+    if let Some(h) = ui.window.handle.hwnd() {
+        theme::apply(h, settings::dark());
+    }
     start_engine(rt.handle().clone(), bus, false);
     nwg::dispatch_thread_events();
 
