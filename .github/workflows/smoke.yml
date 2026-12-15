@@ -38,6 +38,14 @@ jobs:
           try { Invoke-WebRequest "http://127.0.0.1:8898/login?code=falso&state=x" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch { "callback: $_" }
           Start-Sleep 6
           Shot "2-tras-callback"
+          Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class W{[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);[DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);}'
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+          Start-Sleep 1
+          Get-Process cmd,WindowsTerminal,conhost,pwsh -ErrorAction SilentlyContinue | ForEach-Object { if ($_.MainWindowHandle -ne 0) { [W]::ShowWindow($_.MainWindowHandle, 6) | Out-Null } }
+          $h = (Get-Process ripfy).MainWindowHandle
+          [W]::ShowWindow($h, 9) | Out-Null; [W]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep 2
+          Shot "3-ventana"
           "vivo tras callback: $(!$p.HasExited)"
           Get-Content "$env:APPDATA\ripfy\ripfy.log"
       - uses: actions/upload-artifact@v4

@@ -516,7 +516,7 @@ impl App {
                 Msg::LoginFailed(e) => {
                     self.status(&e);
                     self.ui.btn_login.set_visible(true);
-                    nwg::modal_error_message(&self.ui.window, "Ripfy", &e);
+                    nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
                 }
                 Msg::Status(s) => self.status(&s),
                 Msg::Loaded { title, items, root } => {
@@ -668,6 +668,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     Window::builder()
         .title("Ripfy")
         .size((860, 540))
+        .position((60, 40))
         .flags(WindowFlags::MAIN_WINDOW | WindowFlags::VISIBLE)
         .build(&mut ui.window)?;
     let p = &ui.window;
