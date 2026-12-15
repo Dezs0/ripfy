@@ -138,7 +138,8 @@ fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, Str
     };
 
     bus.send(Msg::Status("Conectando con Spotify...".into()));
-    let session = Session::new(session_config, Some(cache.clone()));
+    // Session::new necesita estar dentro del runtime de tokio (usa Handle::current()).
+    let session = rt.block_on(async { Session::new(session_config, Some(cache.clone())) });
     if let Err(e) = rt.block_on(session.connect(creds, true)) {
         let _ = std::fs::remove_file(&cred_file);
         return Err(if from_cache {
