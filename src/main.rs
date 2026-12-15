@@ -1307,9 +1307,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
         .position((160, 120))
         .flags(nwg::WindowFlags::WINDOW)
         .build(&mut ui.sw)?;
-    if let Some(i) = ui.embed.icon(1, Some((32, 32))) {
-        ui.sw.set_icon(Some(&i));
-    }
+    ui.sw.set_icon(Some(&ui.icon));
     nwg::Label::builder()
         .text("Spotify no deja que librespot reproduzca con tu cuenta, así que Ripfy usa el reproductor oficial de Spotify (Soloist).\r\n\r\n1. Pulsa \"Abrir página\", entra con tu cuenta Premium, acepta y crea una clave.\r\n2. Pégala abajo y pulsa Guardar. Ripfy descarga Soloist de Spotify y lo arranca.\r\n3. Solo la primera vez: en la app de Spotify elige el dispositivo \"Ripfy\".")
         .size((516, 170))
