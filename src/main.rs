@@ -284,6 +284,9 @@ struct App {
     paired: bool,
     discord_last: (String, bool),
     solo_authed: bool,
+    /// Aviso modal pendiente: se muestra fuera del manejador (un modal dentro bloquea eventos).
+    alert: Option<(String, bool)>,
+    pair_hint_shown: bool,
     vol_sent: u32,
     vol_user_at: Instant,
 }
@@ -712,7 +715,7 @@ impl App {
     fn save_soloist_key(&mut self) {
         let k = self.ui.sw_key.text().trim().to_string();
         if k.len() < 8 {
-            nwg::modal_info_message(&self.ui.sw, "Ripfy", "Pega la clave de Soloist que creaste en la página de Spotify.");
+            self.alert = Some(("Pega la clave de Soloist que creaste en la página de Spotify.".into(), true));
             return;
         }
         settings::save_soloist_key(&k);
@@ -833,7 +836,10 @@ impl App {
                     }
                 } else if ok == Some(false) {
                     self.status("Empareja Soloist: abre la app de Spotify (celular en el mismo wifi o PC) y elige el dispositivo \"Ripfy\". Solo se hace una vez.");
-                    nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta emparejar el motor oficial una sola vez:\n\n1. Abre la app de Spotify en tu celular (mismo wifi) o en este PC.\n2. Toca el icono de dispositivos.\n3. Elige \"Ripfy\".\n\nDespués ya puedes cerrar la app de Spotify y usar Ripfy.");
+                    if !self.pair_hint_shown {
+                        self.pair_hint_shown = true;
+                        log::info!("soloist: esperando emparejamiento o restauración de sesión");
+                    }
                 } else if ok == Some(true) {
                     self.status("Motor oficial listo.");
                 }
@@ -931,7 +937,7 @@ impl App {
     fn toggle_discord(&mut self) {
         let on = !settings::discord();
         if on && discord_app_id().is_empty() {
-            nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta el Application ID de Discord.\nAñade una línea discord_app_id=TU_ID en %APPDATA%\\ripfy\\ajustes.txt.");
+            self.alert = Some(("Falta el Application ID de Discord.\nAñade una línea discord_app_id=TU_ID en %APPDATA%\\ripfy\\ajustes.txt.".into(), false));
             return;
         }
         settings::save_discord(on);
@@ -1078,8 +1084,7 @@ impl App {
                     self.status(&e);
                     self.ui.btn_login.set_visible(true);
                     self.layout();
-                    let parent = if self.wiz != 0 { &self.ui.sw } else { &self.ui.window };
-                    nwg::modal_error_message(parent, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
+                    self.alert = Some((format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."), self.wiz != 0));
                 }
                 Msg::Status(s) => self.status(&s),
                 Msg::Loaded { title, items, root } => {
@@ -1100,7 +1105,20 @@ impl App {
                 Msg::SoloistReady(tx) => {
                     self.solo_starting = false;
                     self.solo_authed = false;
-                    self.vol_sent = 999;
+                    // Igual que la 0.4.0 (que restauraba la sesión en ~1 s): mandar el volumen ya.
+                    let v = self.ui.vol.pos().min(100) as u32;
+                    let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+                    self.vol_sent = v;
+                    // Pedir el estado de sesión cada 2 s hasta que esté lista (máx. ~1 min).
+                    let t2 = tx.clone();
+                    self.rt.spawn(async move {
+                        for _ in 0..30 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if t2.send(soloist::cmd("get_auth_state")).is_err() {
+                                break;
+                            }
+                        }
+                    });
                     self.solo = Some(tx);
                     self.status("Reproductor oficial arrancado. Comprobando emparejamiento...");
                 }
@@ -1111,8 +1129,7 @@ impl App {
                         self.wizard(2);
                     }
                     self.status(&format!("Soloist: {e}"));
-                    let parent = if self.wiz != 0 { &self.ui.sw } else { &self.ui.window };
-                    nwg::modal_error_message(parent, "Ripfy", &format!("No se pudo usar el motor oficial de Spotify (Soloist).\n\n{e}"));
+                    self.alert = Some((format!("No se pudo usar el motor oficial de Spotify (Soloist).\n\n{e}"), self.wiz != 0));
                 }
                 Msg::SoloistEvent(v) => self.soloist_event(v),
             }
@@ -1453,6 +1470,8 @@ fn main() {
         paired: false,
         discord_last: (String::new(), false),
         solo_authed: false,
+        alert: None,
+        pair_hint_shown: false,
         vol_sent: 999,
         vol_user_at: Instant::now(),
     }));
@@ -1563,6 +1582,12 @@ fn main() {
                 }
             }
             _ => {}
+        }
+        let alert = app.alert.take();
+        drop(app);
+        if let Some((msg, in_wizard)) = alert {
+            let parent = if in_wizard { &ui.sw } else { &ui.window };
+            nwg::modal_info_message(parent, "Ripfy", &msg);
         }
     });
     let f1 = on_evt.clone();
