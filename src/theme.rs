@@ -181,6 +181,8 @@ pub fn list_colors(h: HWND) {
     let dark = DARK.load(Ordering::Relaxed);
     let (bg, fg) = if dark { (BG, FG) } else { (0x00FFFFFF, 0x00000000) };
     unsafe {
+        // LVS_EX_DOUBLEBUFFER nativo: sin parpadeo y respeta el color de fondo.
+        SendMessageW(h, 0x1036, 0x0001_0000, 0x0001_0000);
         SendMessageW(h, LVM_SETBKCOLOR, 0, bg as LPARAM);
         SendMessageW(h, LVM_SETTEXTCOLOR, 0, fg as LPARAM);
         SendMessageW(h, LVM_SETTEXTBKCOLOR, 0, bg as LPARAM);

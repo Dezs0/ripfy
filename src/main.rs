@@ -1284,6 +1284,8 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
                 | ListViewFlags::ALWAYS_SHOW_SELECTION,
         )
         .ex_flags(ListViewExFlags::FULL_ROW_SELECT)
+        // El doble búfer de nwg pinta el fondo de blanco fijo: se usa el nativo de Windows.
+        .double_buffer(false)
         .parent(p)
         .build(&mut ui.list)?;
     ui.list.insert_column("Título");
