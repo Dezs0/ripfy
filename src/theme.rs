@@ -166,6 +166,10 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
         _ => {}
     }
     unsafe { SendMessageW(h, WM_THEMECHANGED, 0, 0) };
+    if class == "SysListView32" {
+        // WM_THEMECHANGED restablece los colores de la lista: se aplican después.
+        list_colors(h);
+    }
     TRUE
 }
 
