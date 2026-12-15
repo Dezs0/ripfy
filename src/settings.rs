@@ -42,3 +42,12 @@ pub fn dark() -> bool {
 pub fn save_dark(v: bool) {
     set("tema", if v { "oscuro" } else { "claro" });
 }
+
+/// Clave de Spotify Soloist del propio usuario (solo se guarda en su PC).
+pub fn soloist_key() -> Option<String> {
+    load().get("soloist_clave").cloned().filter(|k| !k.is_empty())
+}
+
+pub fn save_soloist_key(k: &str) {
+    set("soloist_clave", k);
+}

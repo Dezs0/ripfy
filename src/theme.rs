@@ -94,7 +94,7 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
     let class = class_of(h);
     let theme = match (dark, class.as_str()) {
         (false, _) => Some(""), // vuelve al tema por defecto
-        (true, "SysListView32") | (true, "SysHeader32") => Some("DarkMode_ItemsView"),
+        (true, "SysListView32") => Some("DarkMode_Explorer"),
         (true, "Edit") => Some("DarkMode_CFD"),
         (true, "Button") => Some("DarkMode_Explorer"),
         _ => None,
@@ -110,22 +110,7 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
         }
     }
     if class == "SysListView32" {
-        // Colores de la lista y su cabecera.
-        const LVM_SETBKCOLOR: UINT = 0x1001;
-        const LVM_SETTEXTCOLOR: UINT = 0x1024;
-        const LVM_SETTEXTBKCOLOR: UINT = 0x1026;
-        const LVM_GETHEADER: UINT = 0x101F;
-        let (bg, fg) = if dark { (BG, FG) } else { (0x00FFFFFF, 0x00000000) };
-        unsafe {
-            SendMessageW(h, LVM_SETBKCOLOR, 0, bg as LPARAM);
-            SendMessageW(h, LVM_SETTEXTCOLOR, 0, fg as LPARAM);
-            SendMessageW(h, LVM_SETTEXTBKCOLOR, 0, bg as LPARAM);
-            let header = SendMessageW(h, LVM_GETHEADER, 0, 0) as HWND;
-            if !header.is_null() {
-                let w = wide(if dark { "DarkMode_ItemsView" } else { "" });
-                SetWindowTheme(header, if dark { w.as_ptr() } else { std::ptr::null() }, std::ptr::null());
-            }
-        }
+        list_colors(h);
     }
     if class == "Button" && dark {
         // Casillas: sin tema para que respeten el color de texto oscuro.
@@ -139,6 +124,21 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
         }
     }
     TRUE
+}
+
+/// Colores de la lista (se reaplican también al cambiar su contenido).
+pub fn list_colors(h: HWND) {
+    const LVM_SETBKCOLOR: UINT = 0x1001;
+    const LVM_SETTEXTCOLOR: UINT = 0x1024;
+    const LVM_SETTEXTBKCOLOR: UINT = 0x1026;
+    let dark = DARK.load(Ordering::Relaxed);
+    let (bg, fg) = if dark { (BG, FG) } else { (0x00FFFFFF, 0x00000000) };
+    unsafe {
+        SendMessageW(h, LVM_SETBKCOLOR, 0, bg as LPARAM);
+        SendMessageW(h, LVM_SETTEXTCOLOR, 0, fg as LPARAM);
+        SendMessageW(h, LVM_SETTEXTBKCOLOR, 0, bg as LPARAM);
+        InvalidateRect(h, std::ptr::null(), TRUE);
+    }
 }
 
 /// Aplica (o quita) el modo oscuro a la ventana y todos sus controles.

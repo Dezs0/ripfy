@@ -14,6 +14,15 @@ Requiere **Spotify Premium** (Spotify solo permite reproducir desde clientes de 
 
 También hay un `ripfy.exe` suelto (portable) en cada release.
 
+## Si no suena: motor oficial (Soloist)
+Desde fines de 2025 Spotify niega las claves de audio a librespot en muchas cuentas (ver [librespot#1649](https://github.com/librespot-org/librespot/issues/1649)). En ese caso Ripfy usa **Spotify Soloist**, el reproductor oficial de Spotify:
+1. Ripfy abre la ventana "Motor oficial de Spotify" (también desde el menú de la bandeja).
+2. Crea tu clave en https://developer.spotify.com/dashboard/soloist (requiere Premium) y pégala ahí. Se guarda solo en tu PC.
+3. Ripfy descarga Soloist desde los servidores de Spotify y lo arranca oculto.
+4. Solo la primera vez: en la app de Spotify (celular en el mismo wifi o PC) elige el dispositivo "Ripfy".
+
+Soloist caduca cada 90 días; Ripfy lo vuelve a descargar solo. Usa más RAM que librespot.
+
 ## Uso
 - Doble clic (o Enter) en una lista o álbum para abrirlo; en una canción para reproducirla. Retroceso o "< Atrás" para volver.
 - Escribe arriba y pulsa Enter para buscar canciones, álbumes y playlists.

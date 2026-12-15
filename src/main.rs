@@ -7,6 +7,7 @@
 mod api;
 mod log_file;
 mod settings;
+mod soloist;
 mod theme;
 
 static RECONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -76,6 +77,10 @@ enum Msg {
     Player(PlayerEvent),
     Loaded { title: String, items: Vec<Item>, root: bool },
     Status(String),
+    /// Soloist listo (canal de comandos) o falló.
+    SoloistReady(tokio::sync::mpsc::UnboundedSender<serde_json::Value>),
+    SoloistFailed(String),
+    SoloistEvent(serde_json::Value),
 }
 
 /// Cola de mensajes hacia el hilo de la interfaz + aviso para despertarlo.
@@ -229,6 +234,12 @@ struct Ui {
     tm_dark: nwg::MenuItem,
     tm_sep: nwg::MenuSeparator,
     tm_quit: nwg::MenuItem,
+    tm_soloist: nwg::MenuItem,
+    sw: nwg::Window,
+    sw_text: nwg::Label,
+    sw_open: nwg::Button,
+    sw_key: nwg::TextInput,
+    sw_save: nwg::Button,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -261,6 +272,10 @@ struct App {
     close_to_tray: bool,
     load_at: Instant,
     fast_ends: u32,
+    /// Motor oficial (Soloist) activo: canal de comandos.
+    solo: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+    solo_starting: bool,
+    solo_expected: String,
 }
 
 impl App {
@@ -345,6 +360,9 @@ impl App {
         if let Some(s) = v.sel.filter(|&s| s < v.items.len()) {
             ui.list.select_item(s, true);
         }
+        if let Some(h) = ui.list.handle.hwnd() {
+            theme::list_colors(h);
+        }
         ui.list.set_redraw(true);
         let path: Vec<&str> = self.views.iter().map(|v| v.title.as_str()).collect();
         ui.window.set_text(&format!("Ripfy - {}", path.join(" > ")));
@@ -409,8 +427,27 @@ impl App {
         if self.session().is_none() {
             return;
         }
-        let Some(e) = &self.engine else { return };
         let Some(t) = self.queue.get(i) else { return };
+        if self.solo.is_none() && settings::soloist_key().is_some() {
+            // Motor oficial configurado pero no arrancado: arrancar y tocar al estar listo.
+            self.qidx = i;
+            self.solo_expected = t.uri.clone();
+            self.start_soloist();
+            self.update_now();
+            return;
+        }
+        if let Some(tx) = &self.solo {
+            self.qidx = i;
+            self.solo_expected = t.uri.clone();
+            let _ = tx.send(serde_json::json!({"type": "command", "command": "play", "uri": t.uri}));
+            self.load_at = Instant::now();
+            self.pos_ms = 0;
+            self.pos_at = Instant::now();
+            self.status("Cargando canción...");
+            self.update_now();
+            return;
+        }
+        let Some(e) = &self.engine else { return };
         self.qidx = i;
         match SpotifyUri::from_uri(&t.uri) {
             Ok(u) => {
@@ -468,8 +505,14 @@ impl App {
             self.playing = false;
             self.loaded = false;
             self.ui.timer.stop();
-            self.status("Spotify no entrega el audio a este reproductor para tu cuenta (clave de audio denegada). Hace falta el motor oficial (Soloist).");
             log::error!("audio denegado por Spotify: se detiene la reproducción");
+            if settings::soloist_key().is_some() {
+                self.status("Spotify niega el audio a librespot: usando el motor oficial (Soloist)...");
+                self.start_soloist();
+            } else {
+                self.status("Spotify no entrega el audio a librespot para tu cuenta. Configura el motor oficial (Soloist).");
+                self.show_soloist_setup();
+            }
             return true;
         }
         false
@@ -484,6 +527,17 @@ impl App {
     }
 
     fn toggle(&mut self) {
+        if let Some(tx) = &self.solo {
+            if self.playing {
+                let _ = tx.send(soloist::cmd("pause"));
+            } else if !self.solo_expected.is_empty() {
+                let _ = tx.send(soloist::cmd("play"));
+            } else if !self.queue.is_empty() {
+                let i = self.qidx;
+                self.play_index(i);
+            }
+            return;
+        }
         let Some(e) = &self.engine else { return };
         if self.playing {
             e.player.pause();
@@ -504,6 +558,10 @@ impl App {
             return;
         }
         if self.position() > 3000 && self.loaded {
+            if let Some(tx) = &self.solo {
+                let _ = tx.send(serde_json::json!({"type": "command", "command": "seek", "position_ms": 0}));
+                return;
+            }
             e.player.seek(0);
         } else {
             let j = if self.qidx == 0 { self.queue.len() - 1 } else { self.qidx - 1 };
@@ -515,16 +573,201 @@ impl App {
         if !self.loaded {
             return;
         }
-        let Some(e) = &self.engine else { return };
         let p = (self.position() as i64 + d).max(0) as u32;
+        if let Some(tx) = &self.solo {
+            let _ = tx.send(serde_json::json!({"type": "command", "command": "seek", "position_ms": p}));
+            return;
+        }
+        let Some(e) = &self.engine else { return };
         e.player.seek(p);
     }
 
     fn set_volume_from_bar(&self) {
-        let Some(e) = &self.engine else { return };
         let v = self.ui.vol.pos().min(100) as u32;
+        if let Some(tx) = &self.solo {
+            let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+        }
+        let Some(e) = &self.engine else { return };
         e.mixer.set_volume((v * u16::MAX as u32 / 100) as u16);
         self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
+    }
+
+    fn show_soloist_setup(&self) {
+        let ui = &self.ui;
+        ui.sw_key.set_text(&settings::soloist_key().unwrap_or_default());
+        ui.sw.set_visible(true);
+        ui.sw.set_focus();
+    }
+
+    fn save_soloist_key(&mut self) {
+        let k = self.ui.sw_key.text().trim().to_string();
+        if k.len() < 8 {
+            nwg::modal_info_message(&self.ui.sw, "Ripfy", "Pega la clave de Soloist que creaste en la página de Spotify.");
+            return;
+        }
+        settings::save_soloist_key(&k);
+        self.ui.sw.set_visible(false);
+        self.start_soloist();
+    }
+
+    /// Descarga (si hace falta) y arranca el motor oficial.
+    fn start_soloist(&mut self) {
+        if self.solo_starting || self.solo.is_some() {
+            return;
+        }
+        let Some(key) = settings::soloist_key() else {
+            self.show_soloist_setup();
+            return;
+        };
+        let Some(session) = self.engine.as_ref().map(|e| e.session.clone()) else { return };
+        if let Some(e) = &self.engine {
+            e.player.stop();
+        }
+        if let Some(t) = self.queue.get(self.qidx) {
+            self.solo_expected = t.uri.clone();
+        }
+        self.solo_starting = true;
+        self.status("Preparando el motor oficial de Spotify (Soloist)...");
+        let bus = self.bus.clone();
+        let vol = self.ui.vol.pos().min(100) as u8;
+        self.rt.spawn(async move {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let exe = match soloist::installed_exe() {
+                    Some(x) if tries == 1 => x,
+                    _ => {
+                        bus.send(Msg::Status("Descargando el motor oficial de Spotify (Soloist)...".into()));
+                        match soloist::download(&session).await {
+                            Ok(x) => x,
+                            Err(e) => return bus.send(Msg::SoloistFailed(e)),
+                        }
+                    }
+                };
+                bus.send(Msg::Status("Arrancando Soloist...".into()));
+                let b2 = bus.clone();
+                match soloist::start(&exe, &key, vol, move |v| b2.send(Msg::SoloistEvent(v))).await {
+                    Ok(soloist::Started::Ok(tx)) => return bus.send(Msg::SoloistReady(tx)),
+                    Ok(soloist::Started::Expired) if tries < 2 => continue, // caducó: bajar otra vez
+                    Ok(soloist::Started::Expired) => {
+                        return bus.send(Msg::SoloistFailed("la versión de Soloist caducó".into()));
+                    }
+                    Err(e) => return bus.send(Msg::SoloistFailed(e)),
+                }
+            }
+        });
+    }
+
+    fn soloist_event(&mut self, v: serde_json::Value) {
+        use serde_json::Value;
+        let txt = v.to_string();
+        log::info!("soloist evento: {}", &txt[..txt.len().min(400)]);
+        fn find<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+            match v {
+                Value::Object(m) => m.get(k).or_else(|| m.values().find_map(|x| find(x, k))),
+                Value::Array(a) => a.iter().find_map(|x| find(x, k)),
+                _ => None,
+            }
+        }
+        let name = ["event", "name", "type"]
+            .iter()
+            .filter_map(|k| v.get(*k).and_then(Value::as_str))
+            .find(|n| *n != "event" && *n != "command" && *n != "response")
+            .unwrap_or("")
+            .to_string();
+        let bool_of = |keys: &[&str]| keys.iter().find_map(|k| find(&v, k).and_then(Value::as_bool));
+        match name.as_str() {
+            "auth_state" => {
+                let ok = bool_of(&["authenticated", "is_authenticated", "logged_in", "paired"])
+                    .or_else(|| {
+                        find(&v, "state").and_then(Value::as_str).map(|s| {
+                            let s = s.to_lowercase();
+                            s.contains("authenticated") && !s.contains("not") && !s.contains("un")
+                                || s.contains("logged_in")
+                        })
+                    });
+                if ok == Some(false) {
+                    self.status("Empareja Soloist: abre la app de Spotify (celular en el mismo wifi o PC) y elige el dispositivo \"Ripfy\". Solo se hace una vez.");
+                    nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta emparejar el motor oficial una sola vez:\n\n1. Abre la app de Spotify en tu celular (mismo wifi) o en este PC.\n2. Toca el icono de dispositivos.\n3. Elige \"Ripfy\".\n\nDespués ya puedes cerrar la app de Spotify y usar Ripfy.");
+                } else if ok == Some(true) {
+                    self.status("Motor oficial listo.");
+                }
+            }
+            "position_sync" => {
+                if let Some(p) = find(&v, "position_ms").and_then(Value::as_u64) {
+                    self.pos_ms = p as u32;
+                    self.pos_at = Instant::now();
+                }
+            }
+            "playback_state" | "playback_changed" | "state" => {
+                let playing = bool_of(&["is_playing", "playing"])
+                    .or_else(|| bool_of(&["is_paused", "paused"]).map(|p| !p))
+                    .or_else(|| {
+                        find(&v, "status").or_else(|| find(&v, "playback")).and_then(Value::as_str).map(|s| s.eq_ignore_ascii_case("playing"))
+                    });
+                if let Some(p) = find(&v, "position_ms").and_then(Value::as_u64) {
+                    self.pos_ms = p as u32;
+                    self.pos_at = Instant::now();
+                }
+                if let Some(pl) = playing {
+                    let was = self.playing;
+                    if pl {
+                        self.pos_at = Instant::now();
+                        self.loaded = true;
+                        self.ui.timer.start();
+                        self.status("");
+                    } else {
+                        if was {
+                            self.pos_ms = self.position();
+                        }
+                        self.ui.timer.stop();
+                    }
+                    self.playing = pl;
+                    // ¿Terminó la canción? (se detuvo cerca del final)
+                    if !pl && self.loaded {
+                        if let Some(t) = self.queue.get(self.qidx) {
+                            if t.duration_ms > 0 && self.pos_ms + 2500 >= t.duration_ms {
+                                self.loaded = false;
+                                if let Some(j) = self.next_index(false) {
+                                    self.play_index(j);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "track_changed" => {
+                let uri = find(&v, "uri").and_then(Value::as_str).unwrap_or("").to_string();
+                if !uri.is_empty() && uri != self.solo_expected {
+                    if let Some(j) = self.queue.iter().position(|t| t.uri == uri) {
+                        self.qidx = j;
+                        self.solo_expected = uri;
+                    } else if !self.solo_expected.is_empty() {
+                        // Spotify siguió con otra cosa (autoplay): seguimos nuestra cola.
+                        if let Some(j) = self.next_index(false) {
+                            self.play_index(j);
+                        }
+                    }
+                }
+            }
+            "error" => {
+                let m = find(&v, "message").and_then(Value::as_str).unwrap_or("error");
+                self.status(&format!("Soloist: {m}"));
+            }
+            "command_result" => {
+                if let Some(e) = find(&v, "error").and_then(Value::as_str) {
+                    self.status(&format!("Soloist: {e}"));
+                }
+            }
+            "ripfy_disconnected" => {
+                self.solo = None;
+                self.playing = false;
+                self.ui.timer.stop();
+                self.status("Soloist se cerró. Pulsa Play para volver a arrancarlo.");
+            }
+            _ => {}
+        }
+        self.update_now();
     }
 
     fn toggle_dark(&mut self) {
@@ -613,6 +856,9 @@ impl App {
                     self.playing = false;
                     self.ui.timer.stop();
                     self.ui.btn_login.set_visible(false);
+                    if settings::soloist_key().is_some() && self.solo.is_none() {
+                        self.start_soloist();
+                    }
                     if had.is_none() || self.views.is_empty() {
                         self.load_library();
                     } else {
@@ -638,7 +884,30 @@ impl App {
                     self.views.push(v);
                     self.show_view();
                 }
-                Msg::Player(ev) => self.player_event(ev),
+                Msg::Player(ev) => {
+                    if self.solo.is_none() {
+                        self.player_event(ev)
+                    }
+                }
+                Msg::SoloistReady(tx) => {
+                    self.solo_starting = false;
+                    let v = self.ui.vol.pos().min(100);
+                    let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+                    self.solo = Some(tx);
+                    self.status("Motor oficial (Soloist) listo.");
+                    // Si había una canción elegida, se reanuda con Soloist.
+                    if !self.queue.is_empty() && !self.solo_expected.is_empty() {
+                        let i = self.qidx;
+                        self.play_index(i);
+                    }
+                }
+                Msg::SoloistFailed(e) => {
+                    self.solo_starting = false;
+                    self.solo = None;
+                    self.status(&format!("Soloist: {e}"));
+                    nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo usar el motor oficial de Spotify (Soloist).\n\n{e}"));
+                }
+                Msg::SoloistEvent(v) => self.soloist_event(v),
             }
         }
     }
@@ -850,6 +1119,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     nwg::MenuItem::builder().text("Siguiente").parent(m).build(&mut ui.tm_next)?;
     nwg::MenuItem::builder().text("Cerrar con X = minimizar a la bandeja").parent(m).build(&mut ui.tm_to_tray)?;
     nwg::MenuItem::builder().text("Modo oscuro").parent(m).build(&mut ui.tm_dark)?;
+    nwg::MenuItem::builder().text("Motor oficial de Spotify (Soloist)...").parent(m).build(&mut ui.tm_soloist)?;
     nwg::MenuSeparator::builder().parent(m).build(&mut ui.tm_sep)?;
     nwg::MenuItem::builder().text("Salir").parent(m).build(&mut ui.tm_quit)?;
     nwg::AnimationTimer::builder()
@@ -859,6 +1129,32 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
         .build(&mut ui.timer)?;
     ui.btn_back.set_enabled(false);
     ui.btn_login.set_visible(false);
+
+    // Ventana para configurar el motor oficial (Soloist).
+    nwg::Window::builder()
+        .title("Ripfy - Motor oficial de Spotify")
+        .size((520, 250))
+        .position((120, 120))
+        .flags(nwg::WindowFlags::WINDOW)
+        .build(&mut ui.sw)?;
+    if let Some(i) = ui.embed.icon(1, Some((32, 32))) {
+        ui.sw.set_icon(Some(&i));
+    }
+    nwg::Label::builder()
+        .text("Spotify no deja que librespot reproduzca con tu cuenta, así que Ripfy usa el reproductor oficial de Spotify (Soloist).\r\n\r\n1. Pulsa \"Abrir página\", entra con tu cuenta Premium, acepta y crea una clave.\r\n2. Pégala abajo y pulsa Guardar. Ripfy descarga Soloist de Spotify y lo arranca.\r\n3. Solo la primera vez: en la app de Spotify elige el dispositivo \"Ripfy\".")
+        .size((496, 120))
+        .position((12, 10))
+        .parent(&ui.sw)
+        .build(&mut ui.sw_text)?;
+    nwg::Button::builder().text("Abrir página").size((120, 28)).position((12, 140)).parent(&ui.sw).build(&mut ui.sw_open)?;
+    nwg::TextInput::builder()
+        .placeholder_text(Some("Clave de Soloist"))
+        .password(Some('*'))
+        .size((496, 26))
+        .position((12, 176))
+        .parent(&ui.sw)
+        .build(&mut ui.sw_key)?;
+    nwg::Button::builder().text("Guardar").size((120, 28)).position((388, 210)).parent(&ui.sw).build(&mut ui.sw_save)?;
     Ok(())
 }
 
@@ -936,17 +1232,26 @@ fn main() {
         close_to_tray: settings::close_to_tray(),
         load_at: Instant::now(),
         fast_ends: 0,
+        solo: None,
+        solo_starting: false,
+        solo_expected: String::new(),
     }));
     app.borrow().layout();
     register_media_keys(&ui.window);
 
     let a = app.clone();
-    let handler = nwg::full_bind_event_handler(&ui.window.handle, move |evt, data, h| {
+    let on_evt: Rc<dyn Fn(nwg::Event, nwg::EventData, nwg::ControlHandle)> = Rc::new(move |evt, data, h| {
         use nwg::Event as E;
         // Algunas llamadas de Win32 disparan eventos de forma reentrante: se ignoran.
         let Ok(mut app) = a.try_borrow_mut() else { return };
         let ui = app.ui.clone();
         match evt {
+            E::OnWindowClose if h == ui.sw.handle => {
+                if let nwg::EventData::OnWindowClose(c) = data {
+                    c.close(false);
+                }
+                ui.sw.set_visible(false);
+            }
             E::OnWindowClose if h == ui.window.handle => {
                 if app.close_to_tray {
                     if let nwg::EventData::OnWindowClose(c) = data {
@@ -976,6 +1281,8 @@ fn main() {
                 } else if h == ui.tm_to_tray.handle {
                     app.close_to_tray = !app.close_to_tray;
                     settings::save_close_to_tray(app.close_to_tray);
+                } else if h == ui.tm_soloist.handle {
+                    app.show_soloist_setup();
                 } else if h == ui.tm_dark.handle {
                     app.toggle_dark();
                 } else if h == ui.tm_quit.handle {
@@ -1017,6 +1324,10 @@ fn main() {
                     app.seek_rel(10_000);
                 } else if h == ui.btn_repeat.handle {
                     app.cycle_repeat();
+                } else if h == ui.sw_open.handle {
+                    let _ = open::that_detached(soloist::KEY_PAGE);
+                } else if h == ui.sw_save.handle {
+                    app.save_soloist_key();
                 } else if h == ui.btn_theme.handle {
                     app.toggle_dark();
                 } else if h == ui.btn_cover.handle {
@@ -1030,6 +1341,10 @@ fn main() {
             _ => {}
         }
     });
+    let f1 = on_evt.clone();
+    let handler = nwg::full_bind_event_handler(&ui.window.handle, move |e, d, h| f1(e, d, h));
+    let f2 = on_evt.clone();
+    let handler2 = nwg::full_bind_event_handler(&ui.sw.handle, move |e, d, h| f2(e, d, h));
 
     let a = app.clone();
     let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x10001, move |hwnd, msg, w, l| {
@@ -1057,6 +1372,8 @@ fn main() {
     nwg::dispatch_thread_events();
 
     nwg::unbind_event_handler(&handler);
+    nwg::unbind_event_handler(&handler2);
+    soloist::kill();
     if let Ok(r) = raw {
         let _ = nwg::unbind_raw_event_handler(&r);
     }
