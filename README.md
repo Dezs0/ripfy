@@ -24,11 +24,15 @@ Desde fines de 2025 Spotify niega las claves de audio a librespot en muchas cuen
 Soloist caduca cada 90 días; Ripfy lo vuelve a descargar solo. Usa más RAM que librespot.
 
 ## Uso
+- La primera vez, un tutorial de 4 pasos te guía: iniciar sesión, clave del reproductor oficial, emparejar y listo. Se puede volver a abrir desde el menú de la bandeja.
 - Doble clic (o Enter) en una lista o álbum para abrirlo; en una canción para reproducirla. Retroceso o "< Atrás" para volver.
-- Escribe arriba y pulsa Enter para buscar canciones, álbumes y playlists.
+- Escribe arriba y pulsa Enter para buscar canciones.
 - Espacio pausa (con la lista seleccionada). Botones abajo: anterior, play/pausa, siguiente, -10 s, +10 s, aleatorio, repetir, portada y volumen.
 - **Teclas multimedia del teclado** (play/pausa, siguiente, anterior) funcionan aunque estés dentro de un juego.
 - "Portada" descarga la imagen solo al pulsarlo y la abre en el visor de Windows.
+- Modo oscuro: sigue a Windows; botón "Tema" o menú de la bandeja.
+- La X manda Ripfy a la bandeja (se puede cambiar en el menú de la bandeja).
+- Opcional: mostrar en Discord lo que escuchas (menú de la bandeja).
 - Si algo falla, el error aparece en pantalla y queda en `%APPDATA%\ripfy\ripfy.log`.
 
 ## Qué hace para gastar poco

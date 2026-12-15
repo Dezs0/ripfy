@@ -12,6 +12,7 @@ mod soloist;
 mod theme;
 
 static RECONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOLO_AUTHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn show_window(w: &nwg::Window) {
     w.set_visible(true);
@@ -783,6 +784,10 @@ impl App {
     fn soloist_event(&mut self, v: serde_json::Value) {
         use serde_json::Value;
         let txt = v.to_string();
+        let repeated_auth = txt.contains("auth_state") && self.solo_authed && txt.contains("true");
+        if repeated_auth {
+            return;
+        }
         let noisy = txt.contains("queue_changed") || txt.contains("context_changed") || txt.contains("position_sync");
         let cut = if noisy { 120 } else { 400 };
         let cut = (0..=cut.min(txt.len())).rev().find(|i| txt.is_char_boundary(*i)).unwrap_or(0);
@@ -813,6 +818,7 @@ impl App {
                     });
                 if ok == Some(true) && !self.solo_authed {
                     self.solo_authed = true;
+                    SOLO_AUTHED.store(true, std::sync::atomic::Ordering::SeqCst);
                     let v = self.ui.vol.pos().min(100) as u32;
                     if let Some(tx) = &self.solo {
                         let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
@@ -915,16 +921,21 @@ impl App {
             }
             "error" => {
                 let m = find(&v, "message").and_then(Value::as_str).unwrap_or("error");
-                self.status(&format!("Soloist: {m}"));
+                if !m.contains("requires authentication") {
+                    self.status(&format!("Soloist: {m}"));
+                }
             }
             "command_result" => {
                 if let Some(e) = find(&v, "error").and_then(Value::as_str) {
-                    self.status(&format!("Soloist: {e}"));
+                    if !e.contains("requires authentication") {
+                        self.status(&format!("Soloist: {e}"));
+                    }
                 }
             }
             "ripfy_disconnected" => {
                 self.solo = None;
                 self.solo_authed = false;
+                SOLO_AUTHED.store(false, std::sync::atomic::Ordering::SeqCst);
                 self.playing = false;
                 self.ui.timer.stop();
                 self.status("Soloist se cerró. Pulsa Play para volver a arrancarlo.");
@@ -1105,6 +1116,7 @@ impl App {
                 Msg::SoloistReady(tx) => {
                     self.solo_starting = false;
                     self.solo_authed = false;
+                    SOLO_AUTHED.store(false, std::sync::atomic::Ordering::SeqCst);
                     // Igual que la 0.4.0 (que restauraba la sesión en ~1 s): mandar el volumen ya.
                     let v = self.ui.vol.pos().min(100) as u32;
                     let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
@@ -1114,6 +1126,9 @@ impl App {
                     self.rt.spawn(async move {
                         for _ in 0..30 {
                             tokio::time::sleep(Duration::from_secs(2)).await;
+                            if SOLO_AUTHED.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
                             if t2.send(soloist::cmd("get_auth_state")).is_err() {
                                 break;
                             }
