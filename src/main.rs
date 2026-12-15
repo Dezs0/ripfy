@@ -1,11 +1,17 @@
-//! Ripfy: cliente de Spotify mínimo. Sin colores, sin animaciones, sin letras.
-//! Redibuja solo cuando pasa algo (tecla, evento del reproductor o 1 vez/seg mientras suena).
+//! Ripfy: cliente de Spotify mínimo para Windows.
+//! Interfaz Win32 nativa (controles del sistema, sin GPU, sin colores propios, sin animaciones).
+//! Solo se actualiza cuando pasa algo; mientras suena, el reloj se refresca 1 vez por segundo.
+
+#![windows_subsystem = "windows"]
 
 mod api;
+mod log_file;
 
 use std::{
+    cell::RefCell,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -21,19 +27,8 @@ use librespot_playback::{
     mixer::{self, Mixer, MixerConfig},
     player::{Player, PlayerEvent},
 };
-use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
-    crossterm::{
-        event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-        execute,
-        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-    },
-    layout::{Constraint, Layout},
-    style::{Modifier, Style},
-    text::Line,
-    widgets::{List, ListItem, ListState, Paragraph},
-};
+use log::{error, info};
+use native_windows_gui as nwg;
 use tokio::runtime::Handle;
 
 const OAUTH_SCOPES: &[&str] = &[
@@ -49,28 +44,167 @@ const OAUTH_SCOPES: &[&str] = &[
     "user-read-currently-playing",
 ];
 
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ripfy")
+}
+
+// ---------------------------------------------------------------- mensajes entre hilos
+
+struct Engine {
+    session: Session,
+    player: Arc<Player>,
+    mixer: Arc<dyn Mixer>,
+}
+
 enum Msg {
-    Key(KeyEvent),
-    Redraw,
+    Ready(Engine),
+    LoginFailed(String),
     Player(PlayerEvent),
     Loaded { title: String, items: Vec<Item>, root: bool },
     Status(String),
 }
 
-struct View {
-    title: String,
-    items: Vec<Item>,
-    state: ListState,
+/// Cola de mensajes hacia el hilo de la interfaz + aviso para despertarlo.
+#[derive(Clone)]
+struct Bus {
+    q: Arc<Mutex<Vec<Msg>>>,
+    notice: nwg::NoticeSender,
 }
 
-impl View {
-    fn new(title: String, items: Vec<Item>) -> Self {
-        let mut state = ListState::default();
-        if !items.is_empty() {
-            state.select(Some(0));
+// NoticeSender solo guarda un HWND; enviarlo entre hilos es lo que está diseñado para hacer.
+unsafe impl Send for Bus {}
+unsafe impl Sync for Bus {}
+
+impl Bus {
+    fn send(&self, m: Msg) {
+        if let Ok(mut q) = self.q.lock() {
+            q.push(m);
         }
-        View { title, items, state }
+        self.notice.notice();
     }
+    fn drain(&self) -> Vec<Msg> {
+        self.q.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------- login + motor de audio
+
+fn start_engine(rt: Handle, bus: Bus, force_login: bool) {
+    std::thread::Builder::new()
+        .name("login".into())
+        .spawn(move || match build_engine(&rt, &bus, force_login) {
+            Ok(e) => bus.send(Msg::Ready(e)),
+            Err(e) => {
+                error!("login: {e}");
+                bus.send(Msg::LoginFailed(e))
+            }
+        })
+        .expect("hilo login");
+}
+
+fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, String> {
+    let dir = data_dir();
+    let cred_file = dir.join("credentials.json");
+    if force_login {
+        let _ = std::fs::remove_file(&cred_file);
+    }
+    let cache = Cache::new(Some(&dir), Some(&dir), None, None).map_err(|e| format!("caché: {e}"))?;
+    let session_config = SessionConfig::default();
+
+    let (creds, from_cache) = match cache.credentials() {
+        Some(c) => (c, true),
+        None => {
+            bus.send(Msg::Status(
+                "Inicia sesión en el navegador que se abrió y vuelve aquí...".into(),
+            ));
+            info!("OAuth: iniciando");
+            let client = OAuthClientBuilder::new(
+                &session_config.client_id,
+                "http://127.0.0.1:8898/login",
+                OAUTH_SCOPES.to_vec(),
+            )
+            .open_in_browser()
+            .with_custom_message("Listo. Ya puedes cerrar esta pestaña y volver a Ripfy.")
+            .build()
+            .map_err(|e| format!("OAuth: {e}"))?;
+            let tok = client.get_access_token().map_err(|e| format!("OAuth: {e}"))?;
+            info!("OAuth: token obtenido");
+            (Credentials::with_access_token(tok.access_token), false)
+        }
+    };
+
+    bus.send(Msg::Status("Conectando con Spotify...".into()));
+    let session = Session::new(session_config, Some(cache.clone()));
+    if let Err(e) = rt.block_on(session.connect(creds, true)) {
+        let _ = std::fs::remove_file(&cred_file);
+        return Err(if from_cache {
+            format!("La sesión guardada ya no es válida ({e}). Pulsa \"Iniciar sesión\".")
+        } else {
+            format!("No se pudo conectar: {e}. ¿La cuenta es Premium?")
+        });
+    }
+    info!("Conectado como {}", session.username());
+
+    let mixer_fn = mixer::find(Some("softvol")).ok_or("sin mezclador")?;
+    let mixer = mixer_fn(MixerConfig::default()).map_err(|e| format!("mezclador: {e}"))?;
+    mixer.set_volume(cache.volume().unwrap_or(u16::MAX / 10 * 7));
+
+    let player_config = PlayerConfig {
+        bitrate: Bitrate::Bitrate320, // máximo de Spotify (Ogg Vorbis 320 kbps)
+        gapless: true,
+        normalisation: false, // señal sin procesar
+        ditherer: None,       // salida en coma flotante: no hace falta dither
+        ..Default::default()
+    };
+    let backend = audio_backend::find(None).ok_or("sin salida de audio")?;
+    let player = {
+        let _g = rt.enter();
+        // F32: es el formato nativo de WASAPI en modo compartido (evita conversiones y fallos).
+        Player::new(player_config, session.clone(), mixer.get_soft_volume(), move || {
+            backend(None, AudioFormat::F32)
+        })
+    };
+
+    let mut ch = player.get_player_event_channel();
+    let b = bus.clone();
+    rt.spawn(async move {
+        while let Some(ev) = ch.recv().await {
+            b.send(Msg::Player(ev));
+        }
+    });
+
+    Ok(Engine { session, player, mixer })
+}
+
+// ---------------------------------------------------------------- interfaz
+
+#[derive(Default)]
+struct Ui {
+    window: nwg::Window,
+    btn_lib: nwg::Button,
+    btn_back: nwg::Button,
+    search: nwg::TextInput,
+    btn_search: nwg::Button,
+    list: nwg::ListView,
+    lbl_now: nwg::Label,
+    btn_prev: nwg::Button,
+    btn_play: nwg::Button,
+    btn_next: nwg::Button,
+    btn_rew: nwg::Button,
+    btn_fwd: nwg::Button,
+    chk_shuffle: nwg::CheckBox,
+    btn_repeat: nwg::Button,
+    btn_cover: nwg::Button,
+    btn_login: nwg::Button,
+    lbl_vol: nwg::Label,
+    vol: nwg::TrackBar,
+    status: nwg::StatusBar,
+    notice: nwg::Notice,
+    timer: nwg::AnimationTimer,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,271 +214,163 @@ enum Repeat {
     One,
 }
 
+struct View {
+    title: String,
+    items: Vec<Item>,
+    sel: Option<usize>,
+}
+
 struct App {
-    session: Session,
-    player: Arc<Player>,
-    mixer: Arc<dyn Mixer>,
+    ui: Rc<Ui>,
     rt: Handle,
-    tx: mpsc::Sender<Msg>,
+    bus: Bus,
+    engine: Option<Engine>,
     views: Vec<View>,
     queue: Vec<Item>,
     qidx: usize,
     playing: bool,
     pos_ms: u32,
     pos_at: Instant,
-    shuffle: bool,
     repeat: Repeat,
     rng: u64,
-    status: String,
-    input: Option<String>,
-    cache_dir: PathBuf,
-    quit: bool,
-}
-
-fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("ripfy")
-}
-
-fn main() {
-    // Pocos hilos: el reproductor tiene el suyo propio; la red necesita poco.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio");
-
-    let dir = cache_dir();
-    if std::env::args().any(|a| a == "--logout") {
-        let _ = std::fs::remove_file(dir.join("credentials.json"));
-        println!("Sesión borrada.");
-    }
-    // Solo credenciales y volumen en caché; sin caché de audio (sin escrituras a disco).
-    let cache = Cache::new(Some(&dir), Some(&dir), None, None).expect("cache");
-
-    let session_config = SessionConfig::default();
-    let creds = match cache.credentials() {
-        Some(c) => c,
-        None => {
-            println!("Ripfy: inicia sesión en el navegador que se va a abrir (requiere Spotify Premium).");
-            let client = OAuthClientBuilder::new(
-                &session_config.client_id,
-                "http://127.0.0.1:8898/login",
-                OAUTH_SCOPES.to_vec(),
-            )
-            .open_in_browser()
-            .build()
-            .unwrap_or_else(|e| fatal(&format!("OAuth: {e}")));
-            let tok = client
-                .get_access_token()
-                .unwrap_or_else(|e| fatal(&format!("OAuth: {e}")));
-            Credentials::with_access_token(tok.access_token)
-        }
-    };
-
-    let session = Session::new(session_config, Some(cache.clone()));
-    println!("Conectando...");
-    if let Err(e) = rt.block_on(session.connect(creds, true)) {
-        let _ = std::fs::remove_file(dir.join("credentials.json"));
-        fatal(&format!(
-            "No se pudo conectar: {e}\nSe borró la sesión guardada; vuelve a abrir Ripfy para iniciar sesión de nuevo."
-        ));
-    }
-
-    let mixer_fn = mixer::find(Some("softvol")).expect("softvol");
-    let mixer = mixer_fn(MixerConfig::default()).expect("mixer");
-    mixer.set_volume(cache.volume().unwrap_or(u16::MAX / 10 * 7));
-
-    let player_config = PlayerConfig {
-        bitrate: Bitrate::Bitrate320, // máxima calidad disponible en Spotify (Ogg Vorbis 320)
-        gapless: true,
-        normalisation: false, // señal tal cual, sin procesar
-        ..Default::default()
-    };
-    let backend = audio_backend::find(None).expect("audio backend");
-    let player = {
-        let _g = rt.enter();
-        Player::new(player_config, session.clone(), mixer.get_soft_volume(), move || {
-            backend(None, AudioFormat::default())
-        })
-    };
-
-    let (tx, rx) = mpsc::channel::<Msg>();
-
-    // Eventos del reproductor -> UI.
-    {
-        let mut ch = player.get_player_event_channel();
-        let tx = tx.clone();
-        rt.spawn(async move {
-            while let Some(ev) = ch.recv().await {
-                if tx.send(Msg::Player(ev)).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    // Teclado -> UI (hilo bloqueado en read: 0% CPU en reposo).
-    {
-        let tx = tx.clone();
-        std::thread::spawn(move || loop {
-            match event::read() {
-                Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => {
-                    if tx.send(Msg::Key(k)).is_err() {
-                        break;
-                    }
-                }
-                Ok(Event::Resize(..)) => {
-                    let _ = tx.send(Msg::Redraw);
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        });
-    }
-
-    let mut app = App {
-        session,
-        player,
-        mixer,
-        rt: rt.handle().clone(),
-        tx,
-        views: vec![View::new("Biblioteca".into(), vec![])],
-        queue: vec![],
-        qidx: 0,
-        playing: false,
-        pos_ms: 0,
-        pos_at: Instant::now(),
-        shuffle: false,
-        repeat: Repeat::Off,
-        rng: seed(),
-        status: "Cargando biblioteca...".into(),
-        input: None,
-        cache_dir: dir,
-        quit: false,
-    };
-    app.load_library();
-
-    enable_raw_mode().expect("raw mode");
-    let mut out = std::io::stdout();
-    let _ = execute!(out, EnterAlternateScreen);
-    let mut term = Terminal::new(CrosstermBackend::new(out)).expect("terminal");
-    let _ = term.clear();
-
-    let mut dirty = true;
-    while !app.quit {
-        if dirty {
-            let _ = term.draw(|f| app.draw(f));
-        }
-        let wait = if app.playing { Duration::from_secs(1) } else { Duration::from_secs(3600) };
-        match rx.recv_timeout(wait) {
-            Ok(m) => {
-                app.handle(m);
-                // Vaciar lo pendiente antes de dibujar una sola vez.
-                while let Ok(m) = rx.try_recv() {
-                    app.handle(m);
-                }
-                dirty = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => dirty = app.playing,
-            Err(_) => break,
-        }
-    }
-
-    let _ = disable_raw_mode();
-    let _ = execute!(term.backend_mut(), LeaveAlternateScreen);
-    let _ = term.show_cursor();
-    if let Some(c) = app.session.cache() {
-        c.save_volume(app.mixer.volume());
-    }
-    app.player.stop();
-    app.session.shutdown();
-    let _ = &app.cache_dir;
-    // Salida inmediata, sin esperar hilos.
-    std::process::exit(0);
-}
-
-fn fatal(msg: &str) -> ! {
-    eprintln!("{msg}");
-    eprintln!("Pulsa Enter para salir.");
-    let mut s = String::new();
-    let _ = std::io::stdin().read_line(&mut s);
-    std::process::exit(1);
-}
-
-fn seed() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E3779B97F4A7C15)
-        | 1
 }
 
 impl App {
+    fn status(&self, s: &str) {
+        self.ui.status.set_text(0, s);
+    }
+
     fn rand(&mut self, n: usize) -> usize {
-        // xorshift64: suficiente para mezclar, sin dependencias.
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
         (self.rng % n.max(1) as u64) as usize
     }
 
-    fn spawn_load<F>(&self, title: String, root: bool, fut: F)
+    fn shuffle(&self) -> bool {
+        self.ui.chk_shuffle.check_state() == nwg::CheckBoxState::Checked
+    }
+
+    fn session(&self) -> Option<Session> {
+        self.engine.as_ref().map(|e| e.session.clone())
+    }
+
+    fn spawn_load<F, Fut>(&self, title: String, root: bool, f: F)
     where
-        F: std::future::Future<Output = api::Res<Vec<Item>>> + Send + 'static,
+        F: FnOnce(Session) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = api::Res<Vec<Item>>> + Send + 'static,
     {
-        let tx = self.tx.clone();
+        let Some(s) = self.session() else { return };
+        let bus = self.bus.clone();
         self.rt.spawn(async move {
-            let m = match fut.await {
+            let m = match f(s).await {
                 Ok(items) => Msg::Loaded { title, items, root },
-                Err(e) => Msg::Status(format!("Error: {e}")),
+                Err(e) => {
+                    error!("carga: {e}");
+                    Msg::Status(format!("Error: {e}"))
+                }
             };
-            let _ = tx.send(m);
+            bus.send(m);
         });
     }
 
     fn load_library(&self) {
-        let s = self.session.clone();
-        self.spawn_load("Biblioteca".into(), true, async move { api::library(&s).await });
+        self.status("Cargando biblioteca...");
+        self.spawn_load("Biblioteca".into(), true, |s| async move { api::library(&s).await });
     }
 
-    fn open(&mut self, it: Item) {
-        let s = self.session.clone();
-        self.status = format!("Cargando {}...", it.name);
-        let uri = it.uri.clone();
-        match it.kind {
-            Kind::Liked => self.spawn_load(it.name, false, async move { api::liked(&s).await }),
-            Kind::Playlist => {
-                self.spawn_load(it.name, false, async move { api::playlist(&s, &uri).await })
-            }
-            Kind::Album => {
-                self.spawn_load(it.name, false, async move { api::album(&s, &uri).await })
-            }
-            Kind::Track => {}
+    fn show_view(&self) {
+        let ui = &self.ui;
+        let Some(v) = self.views.last() else { return };
+        ui.list.set_redraw(false);
+        ui.list.clear();
+        for it in &v.items {
+            let tag = match it.kind {
+                Kind::Album => "[álbum] ",
+                Kind::Playlist => "[lista] ",
+                _ => "",
+            };
+            let dur = if it.duration_ms > 0 { api::fmt_ms(it.duration_ms) } else { String::new() };
+            ui.list
+                .insert_items_row(None, &[format!("{tag}{}", it.name), it.sub.clone(), dur]);
+        }
+        if let Some(s) = v.sel.filter(|&s| s < v.items.len()) {
+            ui.list.select_item(s, true);
+        }
+        ui.list.set_redraw(true);
+        let path: Vec<&str> = self.views.iter().map(|v| v.title.as_str()).collect();
+        ui.window.set_text(&format!("Ripfy - {}", path.join(" > ")));
+        ui.btn_back.set_enabled(self.views.len() > 1);
+    }
+
+    fn save_sel(&mut self) {
+        let s = self.ui.list.selected_item();
+        if let Some(v) = self.views.last_mut() {
+            v.sel = s;
         }
     }
 
-    fn view(&mut self) -> &mut View {
-        self.views.last_mut().unwrap()
+    fn back(&mut self) {
+        if self.views.len() > 1 {
+            self.views.pop();
+            self.show_view();
+        }
+    }
+
+    fn search(&mut self) {
+        let q = self.ui.search.text().trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.status("Buscando...");
+        let qq = q.clone();
+        self.spawn_load(format!("Buscar: {q}"), false, move |s| async move {
+            api::search(&s, &qq).await
+        });
+    }
+
+    fn activate(&mut self) {
+        let Some(sel) = self.ui.list.selected_item() else { return };
+        let Some(v) = self.views.last() else { return };
+        let Some(it) = v.items.get(sel).cloned() else { return };
+        match it.kind {
+            Kind::Track => {
+                // La cola son las canciones de la vista actual.
+                self.queue = v.items.iter().filter(|i| i.kind == Kind::Track).cloned().collect();
+                let idx = v.items[..sel].iter().filter(|i| i.kind == Kind::Track).count();
+                self.play_index(idx);
+            }
+            Kind::Liked => {
+                self.status("Cargando...");
+                self.spawn_load(it.name, false, |s| async move { api::liked(&s).await });
+            }
+            Kind::Playlist => {
+                self.status("Cargando lista...");
+                let uri = it.uri.clone();
+                self.spawn_load(it.name, false, move |s| async move { api::playlist(&s, &uri).await });
+            }
+            Kind::Album => {
+                self.status("Cargando álbum...");
+                let uri = it.uri.clone();
+                self.spawn_load(it.name, false, move |s| async move { api::album(&s, &uri).await });
+            }
+        }
     }
 
     fn play_index(&mut self, i: usize) {
-        if i >= self.queue.len() {
-            return;
-        }
+        let Some(e) = &self.engine else { return };
+        let Some(t) = self.queue.get(i) else { return };
         self.qidx = i;
-        match SpotifyUri::from_uri(&self.queue[i].uri) {
+        match SpotifyUri::from_uri(&t.uri) {
             Ok(u) => {
-                self.player.load(u, true, 0);
+                e.player.load(u, true, 0);
                 self.pos_ms = 0;
                 self.pos_at = Instant::now();
-                self.status.clear();
+                self.status("Cargando canción...");
             }
-            Err(e) => self.status = format!("URI inválida: {e}"),
+            Err(err) => self.status(&format!("URI inválida: {err}")),
         }
+        self.update_now();
     }
 
     fn next_index(&mut self, manual: bool) -> Option<usize> {
@@ -355,7 +381,7 @@ impl App {
         if self.repeat == Repeat::One && !manual {
             return Some(self.qidx);
         }
-        if self.shuffle && n > 1 {
+        if self.shuffle() && n > 1 {
             let mut j = self.rand(n);
             if j == self.qidx {
                 j = (j + 1) % n;
@@ -379,20 +405,132 @@ impl App {
         }
     }
 
-    fn handle(&mut self, m: Msg) {
-        match m {
-            Msg::Redraw => {}
-            Msg::Status(s) => self.status = s,
-            Msg::Loaded { title, items, root } => {
-                self.status = format!("{} elementos", items.len());
-                if root {
-                    self.views[0] = View::new(title, items);
-                } else {
-                    self.views.push(View::new(title, items));
-                }
+    fn toggle(&mut self) {
+        let Some(e) = &self.engine else { return };
+        if self.playing {
+            e.player.pause();
+        } else if !self.queue.is_empty() {
+            e.player.play();
+        }
+    }
+
+    fn next(&mut self) {
+        if let Some(j) = self.next_index(true) {
+            self.play_index(j);
+        }
+    }
+
+    fn prev(&mut self) {
+        let Some(e) = &self.engine else { return };
+        if self.position() > 3000 || self.queue.is_empty() {
+            e.player.seek(0);
+        } else {
+            let j = if self.qidx == 0 { self.queue.len() - 1 } else { self.qidx - 1 };
+            self.play_index(j);
+        }
+    }
+
+    fn seek_rel(&mut self, d: i64) {
+        let Some(e) = &self.engine else { return };
+        let p = (self.position() as i64 + d).max(0) as u32;
+        e.player.seek(p);
+    }
+
+    fn set_volume_from_bar(&self) {
+        let Some(e) = &self.engine else { return };
+        let v = self.ui.vol.pos().min(100) as u32;
+        e.mixer.set_volume((v * u16::MAX as u32 / 100) as u16);
+        self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.repeat = match self.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+        self.ui.btn_repeat.set_text(match self.repeat {
+            Repeat::Off => "Repetir: no",
+            Repeat::All => "Repetir: todo",
+            Repeat::One => "Repetir: una",
+        });
+    }
+
+    fn cover(&self) {
+        let Some(s) = self.session() else { return };
+        let uri = self
+            .queue
+            .get(self.qidx)
+            .filter(|_| self.playing || self.pos_ms > 0)
+            .map(|i| i.uri.clone())
+            .or_else(|| {
+                let v = self.views.last()?;
+                let sel = self.ui.list.selected_item()?;
+                v.items.get(sel).filter(|i| i.kind == Kind::Track).map(|i| i.uri.clone())
+            });
+        let Some(uri) = uri else {
+            self.status("Selecciona una canción para ver su portada");
+            return;
+        };
+        self.status("Descargando portada...");
+        let bus = self.bus.clone();
+        self.rt.spawn(async move {
+            let m = match api::cover(&s, &uri).await {
+                Ok(()) => String::new(),
+                Err(e) => format!("Portada: {e}"),
+            };
+            bus.send(Msg::Status(m));
+        });
+    }
+
+    fn update_now(&self) {
+        let txt = match self.queue.get(self.qidx) {
+            Some(t) if self.playing || self.pos_ms > 0 || !self.queue.is_empty() => {
+                let pos = self.position().min(t.duration_ms.max(1));
+                format!(
+                    "{}  {} - {}   {} / {}",
+                    if self.playing { "Sonando:" } else { "En pausa:" },
+                    t.name,
+                    t.sub,
+                    api::fmt_ms(pos),
+                    api::fmt_ms(t.duration_ms)
+                )
             }
-            Msg::Player(ev) => self.player_event(ev),
-            Msg::Key(k) => self.key(k),
+            _ => "Nada sonando".into(),
+        };
+        self.ui.lbl_now.set_text(&txt);
+        self.ui.btn_play.set_text(if self.playing { "Pausa" } else { "Play" });
+    }
+
+    fn on_messages(&mut self) {
+        for m in self.bus.drain() {
+            match m {
+                Msg::Ready(e) => {
+                    let v = e.mixer.volume() as u32 * 100 / u16::MAX as u32;
+                    self.ui.vol.set_pos(v as usize);
+                    self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
+                    self.engine = Some(e);
+                    self.ui.btn_login.set_visible(false);
+                    self.load_library();
+                }
+                Msg::LoginFailed(e) => {
+                    self.status(&e);
+                    self.ui.btn_login.set_visible(true);
+                    nwg::modal_error_message(&self.ui.window, "Ripfy", &e);
+                }
+                Msg::Status(s) => self.status(&s),
+                Msg::Loaded { title, items, root } => {
+                    self.status(&format!("{} elementos", items.len()));
+                    self.save_sel();
+                    let v = View { title, items, sel: Some(0) };
+                    if root {
+                        self.views.truncate(0);
+                    }
+                    self.views.push(v);
+                    self.show_view();
+                }
+                Msg::Player(ev) => self.player_event(ev),
+            }
         }
     }
 
@@ -402,22 +540,30 @@ impl App {
                 self.playing = true;
                 self.pos_ms = position_ms;
                 self.pos_at = Instant::now();
+                self.ui.timer.start();
+                self.status("");
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 self.playing = false;
                 self.pos_ms = position_ms;
+                self.ui.timer.stop();
             }
             PlayerEvent::Seeked { position_ms, .. }
             | PlayerEvent::PositionCorrection { position_ms, .. } => {
                 self.pos_ms = position_ms;
                 self.pos_at = Instant::now();
             }
-            PlayerEvent::Stopped { .. } => self.playing = false,
+            PlayerEvent::Stopped { .. } => {
+                self.playing = false;
+                self.ui.timer.stop();
+            }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
-                if let Some(j) = self.next_index(false) {
-                    if !self.shuffle {
-                        if let Ok(u) = SpotifyUri::from_uri(&self.queue[j].uri) {
-                            self.player.preload(u);
+                if !self.shuffle() {
+                    if let Some(j) = self.next_index(false) {
+                        if let (Some(e), Ok(u)) =
+                            (&self.engine, SpotifyUri::from_uri(&self.queue[j].uri))
+                        {
+                            e.player.preload(u);
                         }
                     }
                 }
@@ -426,11 +572,12 @@ impl App {
                 Some(j) => self.play_index(j),
                 None => {
                     self.playing = false;
-                    self.status = "Fin de la cola".into();
+                    self.ui.timer.stop();
+                    self.status("Fin de la cola");
                 }
             },
             PlayerEvent::Unavailable { .. } => {
-                self.status = "Canción no disponible, saltando".into();
+                self.status("Canción no disponible, saltando");
                 if let Some(j) = self.next_index(true) {
                     if j != self.qidx {
                         self.play_index(j);
@@ -439,211 +586,300 @@ impl App {
             }
             _ => {}
         }
+        self.update_now();
     }
 
-    fn key(&mut self, k: KeyEvent) {
-        // Modo búsqueda: escribir texto.
-        if let Some(mut q) = self.input.take() {
-            match k.code {
-                KeyCode::Enter => {
-                    let q2 = q.trim().to_string();
-                    if !q2.is_empty() {
-                        let s = self.session.clone();
-                        self.status = "Buscando...".into();
-                        let qq = q2.clone();
-                        self.spawn_load(format!("Buscar: {q2}"), false, async move {
-                            api::search(&s, &qq).await
-                        });
-                    }
-                    return;
-                }
-                KeyCode::Esc => return,
-                KeyCode::Backspace => {
-                    q.pop();
-                }
-                KeyCode::Char(c) => q.push(c),
-                _ => {}
-            }
-            self.input = Some(q);
-            return;
+    fn layout(&self) {
+        let ui = &self.ui;
+        let (w, h) = client_size(&ui.window);
+        let (w, h) = (w as i32, h as i32);
+        let m = 6;
+        let bh = 26;
+        let sb = 24; // barra de estado
+        // Fila superior
+        ui.btn_lib.set_position(m, m);
+        ui.btn_lib.set_size(90, bh as u32);
+        ui.btn_back.set_position(m + 94, m);
+        ui.btn_back.set_size(70, bh as u32);
+        ui.btn_login.set_position(m + 168, m);
+        ui.btn_login.set_size(100, bh as u32);
+        let sx = m + 272;
+        ui.search.set_position(sx, m + 1);
+        ui.search.set_size((w - sx - 96).max(50) as u32, (bh - 2) as u32);
+        ui.btn_search.set_position(w - 90, m);
+        ui.btn_search.set_size(84, bh as u32);
+        // Lista
+        let ly = m + bh + m;
+        let bottom = 2 * bh + 3 * m + sb;
+        let lh = (h - ly - bottom).max(40);
+        ui.list.set_position(m, ly);
+        ui.list.set_size((w - 2 * m).max(50) as u32, lh as u32);
+        let cw = (w - 2 * m - 90).max(200);
+        ui.list.set_column_width(0, (cw * 6 / 10) as isize);
+        ui.list.set_column_width(1, (cw * 4 / 10 - 4) as isize);
+        ui.list.set_column_width(2, 70);
+        // Sonando
+        let ny = ly + lh + m;
+        ui.lbl_now.set_position(m, ny + 4);
+        ui.lbl_now.set_size((w - 2 * m).max(50) as u32, (bh - 4) as u32);
+        // Controles
+        let cy = ny + bh + m / 2;
+        let mut x = m;
+        for (b, bw) in [
+            (&ui.btn_prev, 40),
+            (&ui.btn_play, 70),
+            (&ui.btn_next, 40),
+            (&ui.btn_rew, 50),
+            (&ui.btn_fwd, 50),
+        ] {
+            b.set_position(x, cy);
+            b.set_size(bw, bh as u32);
+            x += bw as i32 + 4;
         }
+        ui.chk_shuffle.set_position(x + 6, cy);
+        ui.chk_shuffle.set_size(90, bh as u32);
+        x += 100;
+        ui.btn_repeat.set_position(x, cy);
+        ui.btn_repeat.set_size(110, bh as u32);
+        x += 114;
+        ui.btn_cover.set_position(x, cy);
+        ui.btn_cover.set_size(80, bh as u32);
+        let vx = (w - m - 160).max(x + 90);
+        ui.lbl_vol.set_position(vx - 70, cy + 5);
+        ui.lbl_vol.set_size(66, (bh - 6) as u32);
+        ui.vol.set_position(vx, cy);
+        ui.vol.set_size(160, bh as u32);
+    }
+}
 
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if ctrl => self.quit = true,
-            KeyCode::Char('/') | KeyCode::Char('b') => self.input = Some(String::new()),
-            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
-            KeyCode::PageUp => self.move_sel(-20),
-            KeyCode::PageDown => self.move_sel(20),
-            KeyCode::Home | KeyCode::Char('g') => self.move_sel(i32::MIN / 2),
-            KeyCode::End | KeyCode::Char('G') => self.move_sel(i32::MAX / 2),
-            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left if self.views.len() > 1 => {
-                self.views.pop();
-            }
-            KeyCode::Enter | KeyCode::Right => self.activate(),
-            KeyCode::Char(' ') => {
-                if self.playing {
-                    self.player.pause();
-                } else if !self.queue.is_empty() {
-                    self.player.play();
+fn client_size(w: &nwg::Window) -> (u32, u32) {
+    use winapi::{shared::windef::RECT, um::winuser::GetClientRect};
+    let Some(hwnd) = w.handle.hwnd() else { return (800, 500) };
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe { GetClientRect(hwnd, &mut r) };
+    ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+}
+
+fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
+    use nwg::{
+        Button, CheckBox, Label, ListView, ListViewExFlags, ListViewFlags, ListViewStyle,
+        TextInput, TrackBar, Window, WindowFlags,
+    };
+    Window::builder()
+        .title("Ripfy")
+        .size((860, 540))
+        .flags(WindowFlags::MAIN_WINDOW | WindowFlags::VISIBLE)
+        .build(&mut ui.window)?;
+    let p = &ui.window;
+    Button::builder().text("Biblioteca").parent(p).build(&mut ui.btn_lib)?;
+    Button::builder().text("< Atrás").parent(p).build(&mut ui.btn_back)?;
+    Button::builder().text("Iniciar sesión").parent(p).build(&mut ui.btn_login)?;
+    TextInput::builder()
+        .placeholder_text(Some("Buscar canciones, álbumes o listas (Enter)"))
+        .parent(p)
+        .build(&mut ui.search)?;
+    Button::builder().text("Buscar").parent(p).build(&mut ui.btn_search)?;
+    ListView::builder()
+        .list_style(ListViewStyle::Detailed)
+        .flags(
+            ListViewFlags::VISIBLE
+                | ListViewFlags::TAB_STOP
+                | ListViewFlags::SINGLE_SELECTION
+                | ListViewFlags::ALWAYS_SHOW_SELECTION,
+        )
+        .ex_flags(ListViewExFlags::FULL_ROW_SELECT)
+        .parent(p)
+        .build(&mut ui.list)?;
+    ui.list.insert_column("Título");
+    ui.list.insert_column("Artista / autor");
+    ui.list.insert_column("Duración");
+    ui.list.set_headers_enabled(true);
+    Label::builder().text("Conectando...").parent(p).build(&mut ui.lbl_now)?;
+    Button::builder().text("|<").parent(p).build(&mut ui.btn_prev)?;
+    Button::builder().text("Play").parent(p).build(&mut ui.btn_play)?;
+    Button::builder().text(">|").parent(p).build(&mut ui.btn_next)?;
+    Button::builder().text("-10s").parent(p).build(&mut ui.btn_rew)?;
+    Button::builder().text("+10s").parent(p).build(&mut ui.btn_fwd)?;
+    CheckBox::builder().text("Aleatorio").parent(p).build(&mut ui.chk_shuffle)?;
+    Button::builder().text("Repetir: no").parent(p).build(&mut ui.btn_repeat)?;
+    Button::builder().text("Portada").parent(p).build(&mut ui.btn_cover)?;
+    Label::builder().text("Vol").parent(p).build(&mut ui.lbl_vol)?;
+    TrackBar::builder()
+        .range(Some(0..100))
+        .pos(Some(70))
+        .parent(p)
+        .build(&mut ui.vol)?;
+    nwg::StatusBar::builder().text("Iniciando...").parent(p).build(&mut ui.status)?;
+    nwg::Notice::builder().parent(p).build(&mut ui.notice)?;
+    nwg::AnimationTimer::builder()
+        .parent(p)
+        .interval(Duration::from_secs(1))
+        .active(false)
+        .build(&mut ui.timer)?;
+    ui.btn_back.set_enabled(false);
+    ui.btn_login.set_visible(false);
+    Ok(())
+}
+
+// Teclas multimedia globales (funcionan aunque estés dentro de un juego).
+const HK_PLAY: i32 = 1;
+const HK_NEXT: i32 = 2;
+const HK_PREV: i32 = 3;
+
+fn register_media_keys(w: &nwg::Window) {
+    use winapi::um::winuser::{
+        RegisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    };
+    let Some(hwnd) = w.handle.hwnd() else { return };
+    unsafe {
+        RegisterHotKey(hwnd, HK_PLAY, 0, VK_MEDIA_PLAY_PAUSE as u32);
+        RegisterHotKey(hwnd, HK_NEXT, 0, VK_MEDIA_NEXT_TRACK as u32);
+        RegisterHotKey(hwnd, HK_PREV, 0, VK_MEDIA_PREV_TRACK as u32);
+    }
+}
+
+fn seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1
+}
+
+fn main() {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    log_file::init(&dir.join("ripfy.log"));
+    std::panic::set_hook(Box::new(|p| {
+        let msg = format!("Error interno: {p}");
+        error!("{msg}");
+        log::logger().flush();
+        nwg::error_message("Ripfy", &format!("{msg}\n\nDetalles en %APPDATA%\\ripfy\\ripfy.log"));
+    }));
+    info!("Ripfy {} iniciando", env!("CARGO_PKG_VERSION"));
+
+    // Red: 2 hilos bastan. El reproductor tiene su propio hilo.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio");
+
+    nwg::init().expect("nwg");
+    let mut font = nwg::Font::default();
+    let _ = nwg::Font::builder().family("Segoe UI").size(17).build(&mut font);
+    nwg::Font::set_global_default(Some(font));
+
+    let mut ui = Ui::default();
+    if let Err(e) = build_ui(&mut ui) {
+        nwg::error_message("Ripfy", &format!("No se pudo crear la ventana: {e}"));
+        return;
+    }
+    let ui = Rc::new(ui);
+    let bus = Bus { q: Arc::new(Mutex::new(Vec::new())), notice: ui.notice.sender() };
+
+    let app = Rc::new(RefCell::new(App {
+        ui: ui.clone(),
+        rt: rt.handle().clone(),
+        bus: bus.clone(),
+        engine: None,
+        views: vec![],
+        queue: vec![],
+        qidx: 0,
+        playing: false,
+        pos_ms: 0,
+        pos_at: Instant::now(),
+        repeat: Repeat::Off,
+        rng: seed(),
+    }));
+    app.borrow().layout();
+    register_media_keys(&ui.window);
+
+    let a = app.clone();
+    let handler = nwg::full_bind_event_handler(&ui.window.handle, move |evt, data, h| {
+        use nwg::Event as E;
+        // Algunas llamadas de Win32 disparan eventos de forma reentrante: se ignoran.
+        let Ok(mut app) = a.try_borrow_mut() else { return };
+        let ui = app.ui.clone();
+        match evt {
+            E::OnWindowClose if h == ui.window.handle => nwg::stop_thread_dispatch(),
+            E::OnResize | E::OnWindowMaximize if h == ui.window.handle => app.layout(),
+            E::OnNotice if h == ui.notice.handle => app.on_messages(),
+            E::OnTimerTick if h == ui.timer.handle => app.update_now(),
+            E::OnListViewItemActivated if h == ui.list.handle => app.activate(),
+            E::OnKeyEnter if h == ui.search.handle => app.search(),
+            E::OnKeyPress if h == ui.list.handle => {
+                if let nwg::EventData::OnKey(k) = data {
+                    match k {
+                        0x08 => app.back(),         // Retroceso
+                        0x20 => app.toggle(),       // Espacio
+                        0x0D => app.activate(),     // Enter
+                        _ => {}
+                    }
                 }
             }
-            KeyCode::Char('n') => {
-                if let Some(j) = self.next_index(true) {
-                    self.play_index(j);
-                }
-            }
-            KeyCode::Char('p') => {
-                if self.position() > 3000 || self.queue.is_empty() {
-                    self.player.seek(0);
-                } else {
-                    let j = if self.qidx == 0 { self.queue.len() - 1 } else { self.qidx - 1 };
-                    self.play_index(j);
-                }
-            }
-            KeyCode::Char(',') => {
-                let p = self.position().saturating_sub(10_000);
-                self.player.seek(p);
-            }
-            KeyCode::Char('.') => {
-                let p = self.position() + 10_000;
-                self.player.seek(p);
-            }
-            KeyCode::Char('+') | KeyCode::Char('=') => self.vol(5),
-            KeyCode::Char('-') => self.vol(-5),
-            KeyCode::Char('s') => self.shuffle = !self.shuffle,
-            KeyCode::Char('r') => {
-                self.repeat = match self.repeat {
-                    Repeat::Off => Repeat::All,
-                    Repeat::All => Repeat::One,
-                    Repeat::One => Repeat::Off,
-                }
-            }
-            KeyCode::Char('c') => self.cover(),
-            KeyCode::Char('R') => {
-                if self.views.len() == 1 {
-                    self.status = "Recargando...".into();
-                    self.load_library();
+            E::OnHorizontalScroll if h == ui.vol.handle => app.set_volume_from_bar(),
+            E::OnButtonClick => {
+                if h == ui.btn_lib.handle {
+                    app.load_library();
+                } else if h == ui.btn_back.handle {
+                    app.back();
+                } else if h == ui.btn_search.handle {
+                    app.search();
+                } else if h == ui.btn_play.handle {
+                    app.toggle();
+                } else if h == ui.btn_next.handle {
+                    app.next();
+                } else if h == ui.btn_prev.handle {
+                    app.prev();
+                } else if h == ui.btn_rew.handle {
+                    app.seek_rel(-10_000);
+                } else if h == ui.btn_fwd.handle {
+                    app.seek_rel(10_000);
+                } else if h == ui.btn_repeat.handle {
+                    app.cycle_repeat();
+                } else if h == ui.btn_cover.handle {
+                    app.cover();
+                } else if h == ui.btn_login.handle {
+                    ui.btn_login.set_visible(false);
+                    app.status("Abriendo el navegador para iniciar sesión...");
+                    start_engine(app.rt.clone(), app.bus.clone(), true);
                 }
             }
             _ => {}
         }
-    }
+    });
 
-    fn vol(&mut self, d: i32) {
-        let cur = self.mixer.volume() as i32 * 100 / u16::MAX as i32;
-        let v = (cur + d).clamp(0, 100);
-        self.mixer.set_volume((v * u16::MAX as i32 / 100) as u16);
-    }
-
-    fn move_sel(&mut self, d: i32) {
-        let v = self.view();
-        let n = v.items.len() as i32;
-        if n == 0 {
-            return;
-        }
-        let cur = v.state.selected().unwrap_or(0) as i32;
-        let nxt = (cur.saturating_add(d)).clamp(0, n - 1);
-        v.state.select(Some(nxt as usize));
-    }
-
-    fn activate(&mut self) {
-        let v = self.views.last().unwrap();
-        let Some(sel) = v.state.selected() else { return };
-        let Some(it) = v.items.get(sel).cloned() else { return };
-        if it.kind == Kind::Track {
-            // La cola son las canciones de la vista actual.
-            let tracks: Vec<Item> = v.items.iter().filter(|i| i.kind == Kind::Track).cloned().collect();
-            let idx = v.items[..sel].iter().filter(|i| i.kind == Kind::Track).count();
-            self.queue = tracks;
-            self.play_index(idx);
-        } else {
-            self.open(it);
-        }
-    }
-
-    fn cover(&mut self) {
-        // Portada de lo que suena; si no suena nada, de la canción seleccionada.
-        let uri = self
-            .queue
-            .get(self.qidx)
-            .filter(|_| self.playing || self.pos_ms > 0)
-            .map(|i| i.uri.clone())
-            .or_else(|| {
-                let v = self.views.last().unwrap();
-                v.state
-                    .selected()
-                    .and_then(|s| v.items.get(s))
-                    .filter(|i| i.kind == Kind::Track)
-                    .map(|i| i.uri.clone())
-            });
-        let Some(uri) = uri else {
-            self.status = "Selecciona una canción".into();
-            return;
-        };
-        self.status = "Abriendo portada...".into();
-        let s = self.session.clone();
-        let tx = self.tx.clone();
-        self.rt.spawn(async move {
-            let m = match api::cover(&s, &uri).await {
-                Ok(()) => String::new(),
-                Err(e) => format!("Portada: {e}"),
-            };
-            let _ = tx.send(Msg::Status(m));
-        });
-    }
-
-    fn draw(&mut self, f: &mut ratatui::Frame) {
-        let [top, mid, np, bot] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
-
-        let path: Vec<&str> = self.views.iter().map(|v| v.title.as_str()).collect();
-        f.render_widget(Paragraph::new(format!("Ripfy | {}", path.join(" > "))), top);
-
-        let pos = self.position();
-        let vol = self.mixer.volume() as u32 * 100 / u16::MAX as u32;
-        let now = match self.queue.get(self.qidx) {
-            Some(t) if self.playing || pos > 0 => format!(
-                "{} {} - {}  {}/{}  vol {}%{}{}",
-                if self.playing { ">" } else { "||" },
-                t.name,
-                t.sub,
-                api::fmt_ms(pos.min(t.duration_ms.max(pos))),
-                api::fmt_ms(t.duration_ms),
-                vol,
-                if self.shuffle { "  [aleatorio]" } else { "" },
-                match self.repeat {
-                    Repeat::Off => "",
-                    Repeat::All => "  [repetir]",
-                    Repeat::One => "  [repetir 1]",
+    let a = app.clone();
+    let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x10001, move |_, msg, w, _| {
+        if msg == winapi::um::winuser::WM_HOTKEY {
+            if let Ok(mut app) = a.try_borrow_mut() {
+                match w as i32 {
+                    HK_PLAY => app.toggle(),
+                    HK_NEXT => app.next(),
+                    HK_PREV => app.prev(),
+                    _ => {}
                 }
-            ),
-            _ => format!("-  vol {vol}%"),
-        };
+            }
+            return Some(0);
+        }
+        None
+    });
 
-        let bottom = if let Some(q) = &self.input {
-            f.set_cursor_position((bot.x + 8 + q.chars().count() as u16, bot.y));
-            format!("Buscar: {q}")
-        } else if !self.status.is_empty() {
-            self.status.clone()
-        } else {
-            "Enter abrir/tocar  Esc atrás  / buscar  espacio pausa  n/p sig/ant  ,/. -10s/+10s  +/- vol  s aleat  r repetir  c portada  q salir".into()
-        };
+    start_engine(rt.handle().clone(), bus, false);
+    nwg::dispatch_thread_events();
 
-        let v = self.views.last_mut().unwrap();
-        let items: Vec<ListItem> = v.items.iter().map(|i| ListItem::new(Line::raw(i.label()))).collect();
-        let list = List::new(items)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-            .highlight_symbol("> ");
-        f.render_stateful_widget(list, mid, &mut v.state);
-        f.render_widget(Paragraph::new(now), np);
-        f.render_widget(Paragraph::new(bottom), bot);
+    nwg::unbind_event_handler(&handler);
+    if let Ok(r) = raw {
+        let _ = nwg::unbind_raw_event_handler(&r);
     }
+    if let Some(e) = &app.borrow().engine {
+        if let Some(c) = e.session.cache() {
+            c.save_volume(e.mixer.volume());
+        }
+        e.player.stop();
+    }
+    info!("Ripfy cerrado");
+    log::logger().flush();
+    std::process::exit(0);
 }

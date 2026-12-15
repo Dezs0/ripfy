@@ -1,0 +1,45 @@
+name: smoke-test
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release (puede ser borrador) con Ripfy-Setup-*.exe
+        required: true
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - name: Descargar instalador
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p "Ripfy-Setup-*.exe" -D dl
+      - name: Instalar en silencio, abrir y capturar
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dl\Ripfy-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Ripfy\ripfy.exe"
+          if (!(Test-Path $exe)) { throw "no se instaló" }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$name.png")
+          }
+          $p = Start-Process $exe -PassThru
+          Start-Sleep 10
+          Get-Process msedge,chrome -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep 2
+          Shot "1-inicio"
+          "vivo tras 12s: $(!$p.HasExited)"
+          Get-Process ripfy | Select-Object Id, WorkingSet64, CPU | Format-List
+          # Simula volver del navegador con un código falso: debe mostrar error, no cerrarse.
+          try { Invoke-WebRequest "http://127.0.0.1:8898/login?code=falso&state=x" -UseBasicParsing -TimeoutSec 10 | Out-Null } catch { "callback: $_" }
+          Start-Sleep 6
+          Shot "2-tras-callback"
+          "vivo tras callback: $(!$p.HasExited)"
+          Get-Content "$env:APPDATA\ripfy\ripfy.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: capturas, path: "*.png" }

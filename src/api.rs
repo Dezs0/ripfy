@@ -26,27 +26,6 @@ pub struct Item {
     pub duration_ms: u32,
 }
 
-impl Item {
-    pub fn label(&self) -> String {
-        let tag = match self.kind {
-            Kind::Track => "",
-            Kind::Album => "[album] ",
-            Kind::Playlist => "[lista] ",
-            Kind::Liked => "",
-        };
-        let mut s = format!("{tag}{}", self.name);
-        if !self.sub.is_empty() {
-            s.push_str(" - ");
-            s.push_str(&self.sub);
-        }
-        if self.duration_ms > 0 {
-            s.push_str("  ");
-            s.push_str(&fmt_ms(self.duration_ms));
-        }
-        s
-    }
-}
-
 pub fn fmt_ms(ms: u32) -> String {
     let s = ms / 1000;
     format!("{}:{:02}", s / 60, s % 60)
