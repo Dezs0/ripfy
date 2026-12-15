@@ -1,6 +1,6 @@
 [package]
 name = "ripfy"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
@@ -10,7 +10,7 @@ librespot-oauth = { version = "0.8", default-features = false, features = ["rust
 librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 native-windows-gui = { version = "1.0.13", default-features = false, features = ["list-view", "trackbar", "notice", "animation-timer", "status-bar", "tray-notification", "menu", "embed-resource", "cursor"] }
-winapi = { version = "0.3", features = ["winuser", "windef", "libloaderapi", "dwmapi", "uxtheme", "wingdi", "winreg", "minwindef"] }
+winapi = { version = "0.3", features = ["winuser", "windef", "libloaderapi", "dwmapi", "uxtheme", "wingdi", "winreg", "minwindef", "commctrl"] }
 serde_json = "1"
 librespot-protocol = "0.8"
 protobuf = "3.7"

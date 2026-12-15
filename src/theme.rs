@@ -136,10 +136,14 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
                 // Casillas sin tema, para que el texto use el color claro de WM_CTLCOLORSTATIC.
                 let e = wide("");
                 unsafe { SetWindowTheme(h, e.as_ptr(), e.as_ptr()) };
-            } else if dark {
-                set_theme(h, Some("DarkMode_Explorer"));
-            } else {
+            } else if kind == 0 || kind == 1 || kind == 0xB {
+                // Botones normales: en oscuro se dibujan a mano (WM_DRAWITEM), en claro, los de Windows.
+                use winapi::um::winuser::SetWindowLongW;
+                let style = unsafe { GetWindowLongW(h, GWL_STYLE) } & !0xF;
+                let new_kind = if dark { 0xB } else { 0 }; // BS_OWNERDRAW / BS_PUSHBUTTON
+                unsafe { SetWindowLongW(h, GWL_STYLE, style | new_kind) };
                 set_theme(h, Some("Explorer"));
+                unsafe { InvalidateRect(h, std::ptr::null(), TRUE) };
             }
         }
         "SysListView32" => {
@@ -150,6 +154,9 @@ unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
                 allow_dark(header, dark);
                 set_theme(header, Some(if dark { "DarkMode_ItemsView" } else { "ItemsView" }));
                 unsafe { SendMessageW(header, WM_THEMECHANGED, 0, 0) };
+                unsafe {
+                    winapi::um::commctrl::SetWindowSubclass(h, Some(list_subclass), 1, 0);
+                }
             }
             list_colors(h);
         }
@@ -232,9 +239,96 @@ pub fn on_msg(hwnd: HWND, msg: UINT, w: WPARAM, _l: LPARAM) -> Option<LRESULT> {
                 SetBkColor(w as HDC, EDIT_BG);
                 Some(edit as LRESULT)
             }
+            0x002B => draw_button(_l),       // WM_DRAWITEM
+            0x004E => list_custom_draw(_l),  // WM_NOTIFY
             _ => None,
         }
     }
+}
+
+const BTN_BG: u32 = 0x00333333;
+const BTN_DOWN: u32 = 0x00474747;
+const BTN_BORDER: u32 = 0x00606060;
+const SEL_BG: u32 = 0x00505050;
+
+/// Dibuja un botón en modo oscuro (fondo gris oscuro, borde, texto claro).
+unsafe fn draw_button(l: LPARAM) -> Option<LRESULT> {
+    use winapi::um::{
+        wingdi::{DeleteObject, SetBkMode, TRANSPARENT},
+        winuser::{DRAWITEMSTRUCT, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, FrameRect, GetWindowTextW, ODS_DISABLED, ODS_SELECTED, ODT_BUTTON},
+    };
+    let d = unsafe { &*(l as *const DRAWITEMSTRUCT) };
+    if d.CtlType != ODT_BUTTON {
+        return None;
+    }
+    unsafe {
+        let down = d.itemState & ODS_SELECTED != 0;
+        let disabled = d.itemState & ODS_DISABLED != 0;
+        let fill = CreateSolidBrush(if down { BTN_DOWN } else { BTN_BG });
+        FillRect(d.hDC, &d.rcItem, fill);
+        DeleteObject(fill as _);
+        let border = CreateSolidBrush(BTN_BORDER);
+        FrameRect(d.hDC, &d.rcItem, border);
+        DeleteObject(border as _);
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), 128);
+        SetBkMode(d.hDC, TRANSPARENT as i32);
+        SetTextColor(d.hDC, if disabled { 0x00808080 } else { FG });
+        let mut r = d.rcItem;
+        DrawTextW(d.hDC, buf.as_ptr(), n, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    Some(1)
+}
+
+/// Fila seleccionada de la lista: gris medio con texto claro (en vez de blanco).
+unsafe fn list_custom_draw(l: LPARAM) -> Option<LRESULT> {
+    use winapi::um::commctrl::{
+        CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS, CDIS_SELECTED, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
+        LVIS_SELECTED, LVM_GETITEMSTATE, NM_CUSTOMDRAW, NMLVCUSTOMDRAW,
+    };
+    let hdr = unsafe { &*(l as *const winapi::um::winuser::NMHDR) };
+    if hdr.code != NM_CUSTOMDRAW || class_of(hdr.hwndFrom) != "SysListView32" {
+        return None;
+    }
+    let cd = unsafe { &mut *(l as *mut NMLVCUSTOMDRAW) };
+    match cd.nmcd.dwDrawStage {
+        CDDS_PREPAINT => Some(CDRF_NOTIFYITEMDRAW as LRESULT),
+        CDDS_ITEMPREPAINT => {
+            let item = cd.nmcd.dwItemSpec;
+            let st = unsafe { SendMessageW(hdr.hwndFrom, LVM_GETITEMSTATE, item, LVIS_SELECTED as LPARAM) };
+            if st as u32 & LVIS_SELECTED != 0 {
+                cd.clrText = 0x00FFFFFF;
+                cd.clrTextBk = SEL_BG;
+                cd.nmcd.uItemState &= !(CDIS_SELECTED | CDIS_FOCUS);
+                Some(CDRF_NEWFONT as LRESULT)
+            } else {
+                cd.clrText = FG;
+                cd.clrTextBk = BG;
+                Some(CDRF_NEWFONT as LRESULT)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// La cabecera de columnas manda su NM_CUSTOMDRAW a la lista: texto claro en oscuro.
+unsafe extern "system" fn list_subclass(h: HWND, msg: UINT, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    use winapi::um::commctrl::{CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW, DefSubclassProc, NM_CUSTOMDRAW, NMCUSTOMDRAW};
+    if msg == 0x004E && DARK.load(Ordering::Relaxed) {
+        let hdr = unsafe { &*(l as *const winapi::um::winuser::NMHDR) };
+        if hdr.code == NM_CUSTOMDRAW && class_of(hdr.hwndFrom) == "SysHeader32" {
+            let cd = unsafe { &*(l as *const NMCUSTOMDRAW) };
+            match cd.dwDrawStage {
+                CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as LRESULT,
+                CDDS_ITEMPREPAINT => {
+                    unsafe { SetTextColor(cd.hdc, FG) };
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe { DefSubclassProc(h, msg, w, l) }
 }
 
 #[allow(dead_code)]

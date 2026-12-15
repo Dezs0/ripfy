@@ -283,6 +283,9 @@ struct App {
     logged_in: bool,
     paired: bool,
     discord_last: (String, bool),
+    solo_authed: bool,
+    vol_sent: u32,
+    vol_user_at: Instant,
 }
 
 impl App {
@@ -443,6 +446,13 @@ impl App {
             self.update_now();
             return;
         }
+        if self.solo.is_some() && !self.solo_authed {
+            self.qidx = i;
+            self.solo_expected = t.uri.clone();
+            self.status("Esperando a que el reproductor oficial quede emparejado (elige \"Ripfy\" en la app de Spotify)...");
+            self.update_now();
+            return;
+        }
         if let Some(tx) = &self.solo {
             self.qidx = i;
             self.solo_expected = t.uri.clone();
@@ -589,10 +599,15 @@ impl App {
         e.player.seek(p);
     }
 
-    fn set_volume_from_bar(&self) {
+    fn set_volume_from_bar(&mut self) {
         let v = self.ui.vol.pos().min(100) as u32;
+        self.vol_user_at = Instant::now();
         if let Some(tx) = &self.solo {
-            let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+            // Solo si cambió de verdad (evita bucles y deriva).
+            if v != self.vol_sent && self.solo_authed {
+                let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+                self.vol_sent = v;
+            }
         }
         let Some(e) = &self.engine else { return };
         e.mixer.set_volume((v * u16::MAX as u32 / 100) as u16);
@@ -765,7 +780,10 @@ impl App {
     fn soloist_event(&mut self, v: serde_json::Value) {
         use serde_json::Value;
         let txt = v.to_string();
-        log::info!("soloist evento: {}", &txt[..txt.len().min(400)]);
+        let noisy = txt.contains("queue_changed") || txt.contains("context_changed") || txt.contains("position_sync");
+        let cut = if noisy { 120 } else { 400 };
+        let cut = (0..=cut.min(txt.len())).rev().find(|i| txt.is_char_boundary(*i)).unwrap_or(0);
+        log::info!("soloist evento: {}", &txt[..cut]);
         fn find<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
             match v {
                 Value::Object(m) => m.get(k).or_else(|| m.values().find_map(|x| find(x, k))),
@@ -790,6 +808,18 @@ impl App {
                                 || s.contains("logged_in")
                         })
                     });
+                if ok == Some(true) && !self.solo_authed {
+                    self.solo_authed = true;
+                    let v = self.ui.vol.pos().min(100) as u32;
+                    if let Some(tx) = &self.solo {
+                        let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+                    }
+                    self.vol_sent = v;
+                    if !self.queue.is_empty() && !self.solo_expected.is_empty() {
+                        let i = self.qidx;
+                        self.play_index(i);
+                    }
+                }
                 if ok == Some(true) {
                     self.paired = true;
                     if self.wiz == 3 {
@@ -806,6 +836,18 @@ impl App {
                     nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta emparejar el motor oficial una sola vez:\n\n1. Abre la app de Spotify en tu celular (mismo wifi) o en este PC.\n2. Toca el icono de dispositivos.\n3. Elige \"Ripfy\".\n\nDespués ya puedes cerrar la app de Spotify y usar Ripfy.");
                 } else if ok == Some(true) {
                     self.status("Motor oficial listo.");
+                }
+            }
+            "volume_changed" => {
+                if let Some(vol) = find(&v, "volume").and_then(Value::as_f64) {
+                    let pct = if vol > 100.0 { vol / 655.35 } else if vol <= 1.0 && vol > 0.0 { vol * 100.0 } else { vol };
+                    let pct = pct.round().clamp(0.0, 100.0) as u32;
+                    let bar = self.ui.vol.pos() as u32;
+                    if self.vol_user_at.elapsed() > Duration::from_millis(1500) && pct.abs_diff(bar) >= 2 {
+                        self.ui.vol.set_pos(pct as usize);
+                        self.ui.lbl_vol.set_text(&format!("Vol {pct}%"));
+                        self.vol_sent = pct;
+                    }
                 }
             }
             "position_sync" => {
@@ -876,6 +918,7 @@ impl App {
             }
             "ripfy_disconnected" => {
                 self.solo = None;
+                self.solo_authed = false;
                 self.playing = false;
                 self.ui.timer.stop();
                 self.status("Soloist se cerró. Pulsa Play para volver a arrancarlo.");
@@ -1056,15 +1099,10 @@ impl App {
                 }
                 Msg::SoloistReady(tx) => {
                     self.solo_starting = false;
-                    let v = self.ui.vol.pos().min(100);
-                    let _ = tx.send(serde_json::json!({"type": "command", "command": "set_volume", "volume": v}));
+                    self.solo_authed = false;
+                    self.vol_sent = 999;
                     self.solo = Some(tx);
-                    self.status("Motor oficial (Soloist) listo.");
-                    // Si había una canción elegida, se reanuda con Soloist.
-                    if !self.queue.is_empty() && !self.solo_expected.is_empty() {
-                        let i = self.qidx;
-                        self.play_index(i);
-                    }
+                    self.status("Reproductor oficial arrancado. Comprobando emparejamiento...");
                 }
                 Msg::SoloistFailed(e) => {
                     self.solo_starting = false;
@@ -1412,6 +1450,9 @@ fn main() {
         logged_in: false,
         paired: false,
         discord_last: (String::new(), false),
+        solo_authed: false,
+        vol_sent: 999,
+        vol_user_at: Instant::now(),
     }));
     app.borrow().layout();
     register_media_keys(&ui.window);

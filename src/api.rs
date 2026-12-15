@@ -4,7 +4,7 @@
 //! de Spotify (la que usa la app oficial, vía librespot): no sufre el límite 429 de la Web API
 //! pública. Solo la búsqueda de álbumes/listas usa la Web API, con tiempo límite y sin reintentos.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::Mutex};
 
 use bytes::Bytes;
 use librespot_core::{session::Session, spotify_id::SpotifyId, spotify_uri::SpotifyUri};
@@ -53,6 +53,7 @@ fn es<E: std::fmt::Display>(e: E) -> String {
 /// Token OAuth del último inicio de sesión (sirve para la Web API durante ~1 h).
 static OAUTH_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
+#[allow(dead_code)]
 pub fn set_oauth_token(t: String) {
     if let Ok(mut g) = OAUTH_TOKEN.lock() {
         *g = Some(t);
@@ -378,32 +379,20 @@ fn enc(q: &str, space_plus: bool) -> String {
 pub async fn search(session: &Session, q: &str) -> Res<Vec<Item>> {
     // Canciones: contexto de búsqueda interno (sin límite 429).
     let ctx_uri = format!("spotify:search:{}", enc(q, true));
-    let mut out = match context_uris(session, &ctx_uri, 50).await {
+    let out = match context_uris(session, &ctx_uri, 50).await {
         Ok(uris) => resolve_tracks(session, uris).await,
         Err(e) => {
             warn!("búsqueda interna: {e}");
             Vec::new()
         }
     };
-    // Álbumes y listas: Web API, como extra (si Spotify la limita, se omite).
-    match tokio::time::timeout(Duration::from_secs(8), web_search(session, q)).await {
-        Ok(Ok(mut extra)) => {
-            if out.is_empty() {
-                // Si la búsqueda interna falló, la Web API también trae canciones.
-                out.append(&mut extra);
-            } else {
-                out.extend(extra.into_iter().filter(|i| i.kind != Kind::Track));
-            }
-        }
-        Ok(Err(e)) => warn!("búsqueda Web API: {e}"),
-        Err(_) => warn!("búsqueda Web API: sin respuesta en 8 s (límite de Spotify)"),
-    }
     if out.is_empty() {
         return Err("Spotify no devolvió resultados (o está limitando las búsquedas). Prueba en un momento.".into());
     }
     Ok(out)
 }
 
+#[allow(dead_code)]
 async fn web_token(session: &Session) -> Res<String> {
     if let Some(t) = OAUTH_TOKEN.lock().ok().and_then(|g| g.clone()) {
         return Ok(t);
@@ -411,6 +400,7 @@ async fn web_token(session: &Session) -> Res<String> {
     session.login5().auth_token().await.map(|t| t.access_token).map_err(es)
 }
 
+#[allow(dead_code)]
 async fn get_json(session: &Session, url: &str) -> Res<Value> {
     let tok = web_token(session).await?;
     let req = http::Request::builder()
@@ -424,10 +414,12 @@ async fn get_json(session: &Session, url: &str) -> Res<Value> {
     serde_json::from_slice(&body).map_err(es)
 }
 
+#[allow(dead_code)]
 fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+#[allow(dead_code)]
 fn artists(v: &Value) -> String {
     v.get("artists")
         .and_then(Value::as_array)
@@ -435,6 +427,7 @@ fn artists(v: &Value) -> String {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 async fn web_search(session: &Session, q: &str) -> Res<Vec<Item>> {
     let url = format!("{API}/search?q={}&type=track,album,playlist&limit=10", enc(q, false));
     let v = get_json(session, &url).await?;

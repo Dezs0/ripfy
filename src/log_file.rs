@@ -39,9 +39,7 @@ impl log::Log for FileLog {
             .unwrap_or(0);
         if let Ok(mut f) = self.0.lock() {
             let _ = writeln!(f, "{secs} {:<5} {}: {}", r.level(), r.target(), r.args());
-            if r.level() <= log::Level::Warn {
-                let _ = f.flush();
-            }
+            let _ = f.flush();
         }
     }
 

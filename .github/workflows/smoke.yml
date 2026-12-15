@@ -28,7 +28,7 @@ jobs:
             $bmp.Save("$name.png")
           }
           New-Item -ItemType Directory -Force "$env:APPDATA\ripfy" | Out-Null
-          Set-Content "$env:APPDATA\ripfy\ajustes.txt" "tema=oscuro"
+          Set-Content "$env:APPDATA\ripfy\ajustes.txt" "tema=oscuro`ntutorial=1"
           $p = Start-Process $exe -PassThru
           Start-Sleep 10
           Get-Process msedge,chrome -ErrorAction SilentlyContinue | Stop-Process -Force
