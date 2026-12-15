@@ -7,6 +7,7 @@
 mod api;
 mod log_file;
 mod settings;
+mod discord;
 mod soloist;
 mod theme;
 
@@ -235,6 +236,7 @@ struct Ui {
     tm_sep: nwg::MenuSeparator,
     tm_quit: nwg::MenuItem,
     tm_soloist: nwg::MenuItem,
+    tm_discord: nwg::MenuItem,
     sw: nwg::Window,
     sw_text: nwg::Label,
     sw_open: nwg::Button,
@@ -276,6 +278,11 @@ struct App {
     solo: Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
     solo_starting: bool,
     solo_expected: String,
+    /// Paso del tutorial de primer inicio (0 = cerrado).
+    wiz: u8,
+    logged_in: bool,
+    paired: bool,
+    discord_last: (String, bool),
 }
 
 impl App {
@@ -592,11 +599,99 @@ impl App {
         self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
     }
 
-    fn show_soloist_setup(&self) {
-        let ui = &self.ui;
-        ui.sw_key.set_text(&settings::soloist_key().unwrap_or_default());
+    /// Abre el tutorial (también sirve para configurar Soloist más tarde).
+    fn show_soloist_setup(&mut self) {
+        let step = if !self.logged_in { 1 } else { 2 };
+        self.wizard(step);
+    }
+
+    /// Tutorial de primer inicio: 1 sesión, 2 clave Soloist, 3 emparejar, 4 listo.
+    fn wizard(&mut self, step: u8) {
+        let ui = self.ui.clone();
+        self.wiz = step;
+        let (title, text, open_txt, next_txt, key) = match step {
+            1 => (
+                "Paso 1 de 4: inicia sesión",
+                if self.logged_in {
+                    "Ya iniciaste sesión en Spotify. Pulsa Siguiente.".to_string()
+                } else {
+                    "Ripfy necesita tu cuenta de Spotify Premium.\r\n\r\nSe abrió (o se abrirá) el navegador para iniciar sesión. Acepta y vuelve aquí: este paso avanza solo.\r\n\r\nSi no se abrió, pulsa \"Iniciar sesión\".".to_string()
+                },
+                Some("Iniciar sesión"),
+                "Siguiente",
+                false,
+            ),
+            2 => (
+                "Paso 2 de 4: clave del reproductor oficial",
+                "Spotify ya no deja reproducir a programas como librespot con muchas cuentas, así que Ripfy usa el reproductor oficial de Spotify (Soloist).\r\n\r\n1. Pulsa \"Abrir página\" y entra con tu cuenta Premium.\r\n2. Acepta los términos y crea una clave.\r\n3. Pégala abajo y pulsa Guardar. Se guarda solo en este PC.".to_string(),
+                Some("Abrir página"),
+                "Guardar",
+                true,
+            ),
+            3 => (
+                "Paso 3 de 4: emparejar (solo una vez)",
+                "Ripfy está descargando y arrancando el reproductor oficial.\r\n\r\n1. Abre la app de Spotify en tu celular (mismo wifi) o en este PC.\r\n2. Toca el icono de dispositivos (abajo).\r\n3. Elige \"Ripfy\".\r\n\r\nEste paso avanza solo cuando quede emparejado.".to_string(),
+                None,
+                "Ya lo hice",
+                false,
+            ),
+            _ => (
+                "Paso 4 de 4: listo",
+                "Todo listo. Ya puedes cerrar la app de Spotify y usar Ripfy.\r\n\r\nConsejos: doble clic en una playlist para abrirla y en una canción para tocarla. Las teclas multimedia del teclado funcionan dentro de los juegos. La X manda Ripfy a la bandeja.\r\n\r\nPuedes volver a ver esto desde el menú de la bandeja.".to_string(),
+                None,
+                "Empezar",
+                false,
+            ),
+        };
+        ui.sw.set_text(&format!("Ripfy - {title}"));
+        ui.sw_text.set_text(&text);
+        match open_txt {
+            Some(t) => {
+                ui.sw_open.set_text(t);
+                ui.sw_open.set_visible(true);
+            }
+            None => ui.sw_open.set_visible(false),
+        }
+        ui.sw_save.set_text(next_txt);
+        ui.sw_save.set_enabled(step != 1 || self.logged_in);
+        ui.sw_key.set_visible(key);
+        if key {
+            ui.sw_key.set_text(&settings::soloist_key().unwrap_or_default());
+        }
         ui.sw.set_visible(true);
         ui.sw.set_focus();
+    }
+
+    fn wizard_open(&mut self) {
+        match self.wiz {
+            1 => {
+                self.status("Abriendo el navegador para iniciar sesión...");
+                start_engine(self.rt.clone(), self.bus.clone(), true);
+            }
+            2 => {
+                let _ = open::that_detached(soloist::KEY_PAGE);
+            }
+            _ => {}
+        }
+    }
+
+    fn wizard_next(&mut self) {
+        match self.wiz {
+            1 => self.wizard(if settings::soloist_key().is_some() && self.paired { 4 } else { 2 }),
+            2 => self.save_soloist_key(),
+            3 => self.wizard(4),
+            _ => self.wizard_close(),
+        }
+    }
+
+    fn wizard_close(&mut self) {
+        if self.wiz == 4 {
+            settings::save_wizard_done();
+        }
+        self.wiz = 0;
+        self.ui.sw.set_visible(false);
+        self.ui.window.set_visible(true);
+        self.ui.window.set_focus();
     }
 
     fn save_soloist_key(&mut self) {
@@ -606,8 +701,17 @@ impl App {
             return;
         }
         settings::save_soloist_key(&k);
-        self.ui.sw.set_visible(false);
+        if self.solo.is_some() {
+            // Clave nueva: reiniciar el motor.
+            self.solo = None;
+            soloist::kill();
+        }
         self.start_soloist();
+        if self.wiz != 0 {
+            if self.paired { self.wizard(4) } else { self.wizard(3) }
+        } else {
+            self.ui.sw.set_visible(false);
+        }
     }
 
     /// Descarga (si hace falta) y arranca el motor oficial.
@@ -686,7 +790,18 @@ impl App {
                                 || s.contains("logged_in")
                         })
                     });
-                if ok == Some(false) {
+                if ok == Some(true) {
+                    self.paired = true;
+                    if self.wiz == 3 {
+                        self.wizard(4);
+                    }
+                }
+                if ok == Some(false) && self.wiz != 0 {
+                    self.paired = false;
+                    if self.wiz != 3 {
+                        self.wizard(3);
+                    }
+                } else if ok == Some(false) {
                     self.status("Empareja Soloist: abre la app de Spotify (celular en el mismo wifi o PC) y elige el dispositivo \"Ripfy\". Solo se hace una vez.");
                     nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta emparejar el motor oficial una sola vez:\n\n1. Abre la app de Spotify en tu celular (mismo wifi) o en este PC.\n2. Toca el icono de dispositivos.\n3. Elige \"Ripfy\".\n\nDespués ya puedes cerrar la app de Spotify y usar Ripfy.");
                 } else if ok == Some(true) {
@@ -770,10 +885,54 @@ impl App {
         self.update_now();
     }
 
+    fn toggle_discord(&mut self) {
+        let on = !settings::discord();
+        if on && discord_app_id().is_empty() {
+            nwg::modal_info_message(&self.ui.window, "Ripfy", "Falta el Application ID de Discord.\nAñade una línea discord_app_id=TU_ID en %APPDATA%\\ripfy\\ajustes.txt.");
+            return;
+        }
+        settings::save_discord(on);
+        if on {
+            discord::start(discord_app_id());
+            self.discord_last = (String::new(), false);
+            self.discord_update();
+            self.status("Discord: mostrando lo que escuchas.");
+        } else {
+            discord::stop();
+            self.status("Discord: desactivado.");
+        }
+    }
+
+    /// Envía a Discord solo cuando cambia la canción o play/pausa.
+    fn discord_update(&mut self) {
+        if !settings::discord_cached() {
+            return;
+        }
+        let Some(t) = self.queue.get(self.qidx) else { return };
+        let key = (t.uri.clone(), self.playing);
+        if key == self.discord_last || (!self.loaded && !self.playing) {
+            return;
+        }
+        self.discord_last = key;
+        if self.playing {
+            discord::send(discord::Update::Playing {
+                title: t.name.clone(),
+                artist: t.sub.clone(),
+                elapsed_ms: self.position(),
+                duration_ms: t.duration_ms,
+            });
+        } else {
+            discord::send(discord::Update::Paused { title: t.name.clone(), artist: t.sub.clone() });
+        }
+    }
+
     fn toggle_dark(&mut self) {
         let dark = !theme::DARK.load(std::sync::atomic::Ordering::Relaxed);
         settings::save_dark(dark);
         if let Some(h) = self.ui.window.handle.hwnd() {
+            theme::apply(h, dark);
+        }
+        if let Some(h) = self.ui.sw.handle.hwnd() {
             theme::apply(h, dark);
         }
     }
@@ -818,7 +977,7 @@ impl App {
         });
     }
 
-    fn update_now(&self) {
+    fn update_now(&mut self) {
         let txt = match self.queue.get(self.qidx) {
             Some(t) if self.playing || self.pos_ms > 0 || !self.queue.is_empty() => {
                 let pos = self.position().min(t.duration_ms.max(1));
@@ -834,6 +993,7 @@ impl App {
             _ => "Nada sonando".into(),
         };
         self.ui.lbl_now.set_text(&txt);
+        self.discord_update();
         let tip: String = txt.chars().take(120).collect();
         self.ui.tray.set_tip(&tip);
         self.ui.btn_play.set_text(if self.playing { "Pausa" } else { "Play" });
@@ -856,6 +1016,10 @@ impl App {
                     self.playing = false;
                     self.ui.timer.stop();
                     self.ui.btn_login.set_visible(false);
+                    self.logged_in = true;
+                    if self.wiz == 1 {
+                        self.wizard(1);
+                    }
                     if settings::soloist_key().is_some() && self.solo.is_none() {
                         self.start_soloist();
                     }
@@ -871,7 +1035,8 @@ impl App {
                     self.status(&e);
                     self.ui.btn_login.set_visible(true);
                     self.layout();
-                    nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
+                    let parent = if self.wiz != 0 { &self.ui.sw } else { &self.ui.window };
+                    nwg::modal_error_message(parent, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
                 }
                 Msg::Status(s) => self.status(&s),
                 Msg::Loaded { title, items, root } => {
@@ -904,8 +1069,12 @@ impl App {
                 Msg::SoloistFailed(e) => {
                     self.solo_starting = false;
                     self.solo = None;
+                    if self.wiz == 3 {
+                        self.wizard(2);
+                    }
                     self.status(&format!("Soloist: {e}"));
-                    nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo usar el motor oficial de Spotify (Soloist).\n\n{e}"));
+                    let parent = if self.wiz != 0 { &self.ui.sw } else { &self.ui.window };
+                    nwg::modal_error_message(parent, "Ripfy", &format!("No se pudo usar el motor oficial de Spotify (Soloist).\n\n{e}"));
                 }
                 Msg::SoloistEvent(v) => self.soloist_event(v),
             }
@@ -1119,7 +1288,8 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     nwg::MenuItem::builder().text("Siguiente").parent(m).build(&mut ui.tm_next)?;
     nwg::MenuItem::builder().text("Cerrar con X = minimizar a la bandeja").parent(m).build(&mut ui.tm_to_tray)?;
     nwg::MenuItem::builder().text("Modo oscuro").parent(m).build(&mut ui.tm_dark)?;
-    nwg::MenuItem::builder().text("Motor oficial de Spotify (Soloist)...").parent(m).build(&mut ui.tm_soloist)?;
+    nwg::MenuItem::builder().text("Tutorial / motor oficial de Spotify...").parent(m).build(&mut ui.tm_soloist)?;
+    nwg::MenuItem::builder().text("Mostrar en Discord lo que escucho").parent(m).build(&mut ui.tm_discord)?;
     nwg::MenuSeparator::builder().parent(m).build(&mut ui.tm_sep)?;
     nwg::MenuItem::builder().text("Salir").parent(m).build(&mut ui.tm_quit)?;
     nwg::AnimationTimer::builder()
@@ -1133,8 +1303,8 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     // Ventana para configurar el motor oficial (Soloist).
     nwg::Window::builder()
         .title("Ripfy - Motor oficial de Spotify")
-        .size((520, 250))
-        .position((120, 120))
+        .size((540, 300))
+        .position((160, 120))
         .flags(nwg::WindowFlags::WINDOW)
         .build(&mut ui.sw)?;
     if let Some(i) = ui.embed.icon(1, Some((32, 32))) {
@@ -1142,19 +1312,19 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     }
     nwg::Label::builder()
         .text("Spotify no deja que librespot reproduzca con tu cuenta, así que Ripfy usa el reproductor oficial de Spotify (Soloist).\r\n\r\n1. Pulsa \"Abrir página\", entra con tu cuenta Premium, acepta y crea una clave.\r\n2. Pégala abajo y pulsa Guardar. Ripfy descarga Soloist de Spotify y lo arranca.\r\n3. Solo la primera vez: en la app de Spotify elige el dispositivo \"Ripfy\".")
-        .size((496, 120))
-        .position((12, 10))
+        .size((516, 170))
+        .position((12, 12))
         .parent(&ui.sw)
         .build(&mut ui.sw_text)?;
-    nwg::Button::builder().text("Abrir página").size((120, 28)).position((12, 140)).parent(&ui.sw).build(&mut ui.sw_open)?;
+    nwg::Button::builder().text("Abrir página").size((140, 30)).position((12, 190)).parent(&ui.sw).build(&mut ui.sw_open)?;
     nwg::TextInput::builder()
         .placeholder_text(Some("Clave de Soloist"))
         .password(Some('*'))
-        .size((496, 26))
-        .position((12, 176))
+        .size((516, 26))
+        .position((12, 226))
         .parent(&ui.sw)
         .build(&mut ui.sw_key)?;
-    nwg::Button::builder().text("Guardar").size((120, 28)).position((388, 210)).parent(&ui.sw).build(&mut ui.sw_save)?;
+    nwg::Button::builder().text("Siguiente").size((140, 30)).position((388, 262)).parent(&ui.sw).build(&mut ui.sw_save)?;
     Ok(())
 }
 
@@ -1173,6 +1343,10 @@ fn register_media_keys(w: &nwg::Window) {
         RegisterHotKey(hwnd, HK_NEXT, 0, VK_MEDIA_NEXT_TRACK as u32);
         RegisterHotKey(hwnd, HK_PREV, 0, VK_MEDIA_PREV_TRACK as u32);
     }
+}
+
+fn discord_app_id() -> String {
+    settings::get("discord_app_id").unwrap_or_else(|| discord::DEFAULT_APP_ID.to_string())
 }
 
 fn seed() -> u64 {
@@ -1203,6 +1377,7 @@ fn main() {
         .expect("tokio");
 
     nwg::init().expect("nwg");
+    theme::init(settings::dark());
     let mut font = nwg::Font::default();
     let _ = nwg::Font::builder().family("Segoe UI").size(17).build(&mut font);
     nwg::Font::set_global_default(Some(font));
@@ -1235,6 +1410,10 @@ fn main() {
         solo: None,
         solo_starting: false,
         solo_expected: String::new(),
+        wiz: 0,
+        logged_in: false,
+        paired: false,
+        discord_last: (String::new(), false),
     }));
     app.borrow().layout();
     register_media_keys(&ui.window);
@@ -1250,7 +1429,7 @@ fn main() {
                 if let nwg::EventData::OnWindowClose(c) = data {
                     c.close(false);
                 }
-                ui.sw.set_visible(false);
+                app.wizard_close();
             }
             E::OnWindowClose if h == ui.window.handle => {
                 if app.close_to_tray {
@@ -1265,6 +1444,7 @@ fn main() {
             E::OnContextMenu if h == ui.tray.handle => {
                 ui.tm_to_tray.set_checked(app.close_to_tray);
                 ui.tm_dark.set_checked(theme::DARK.load(std::sync::atomic::Ordering::Relaxed));
+                ui.tm_discord.set_checked(settings::discord());
                 let (x, y) = nwg::GlobalCursor::position();
                 ui.tray_menu.popup(x, y);
             }
@@ -1281,6 +1461,8 @@ fn main() {
                 } else if h == ui.tm_to_tray.handle {
                     app.close_to_tray = !app.close_to_tray;
                     settings::save_close_to_tray(app.close_to_tray);
+                } else if h == ui.tm_discord.handle {
+                    app.toggle_discord();
                 } else if h == ui.tm_soloist.handle {
                     app.show_soloist_setup();
                 } else if h == ui.tm_dark.handle {
@@ -1294,6 +1476,7 @@ fn main() {
             E::OnTimerTick if h == ui.timer.handle => app.update_now(),
             E::OnListViewItemActivated if h == ui.list.handle => app.activate(),
             E::OnKeyEnter if h == ui.search.handle => app.search(),
+            E::OnKeyEnter if h == ui.sw_key.handle => app.wizard_next(),
             E::OnKeyPress if h == ui.list.handle => {
                 if let nwg::EventData::OnKey(k) = data {
                     match k {
@@ -1325,9 +1508,9 @@ fn main() {
                 } else if h == ui.btn_repeat.handle {
                     app.cycle_repeat();
                 } else if h == ui.sw_open.handle {
-                    let _ = open::that_detached(soloist::KEY_PAGE);
+                    app.wizard_open();
                 } else if h == ui.sw_save.handle {
-                    app.save_soloist_key();
+                    app.wizard_next();
                 } else if h == ui.btn_theme.handle {
                     app.toggle_dark();
                 } else if h == ui.btn_cover.handle {
@@ -1368,12 +1551,28 @@ fn main() {
     if let Some(h) = ui.window.handle.hwnd() {
         theme::apply(h, settings::dark());
     }
+    if let Some(h) = ui.sw.handle.hwnd() {
+        theme::apply(h, settings::dark());
+    }
+    let raw2 = nwg::bind_raw_event_handler(&ui.sw.handle, 0x10002, move |hwnd, msg, w, l| {
+        theme::on_msg(hwnd, msg, w, l)
+    });
+    if settings::discord() {
+        discord::start(discord_app_id());
+    }
+    if !settings::wizard_done() {
+        ui.window.set_visible(false);
+        app.borrow_mut().wizard(1);
+    }
     start_engine(rt.handle().clone(), bus, false);
     nwg::dispatch_thread_events();
 
     nwg::unbind_event_handler(&handler);
     nwg::unbind_event_handler(&handler2);
     soloist::kill();
+    if let Ok(r) = raw2 {
+        let _ = nwg::unbind_raw_event_handler(&r);
+    }
     if let Ok(r) = raw {
         let _ = nwg::unbind_raw_event_handler(&r);
     }

@@ -51,3 +51,38 @@ pub fn soloist_key() -> Option<String> {
 pub fn save_soloist_key(k: &str) {
     set("soloist_clave", k);
 }
+
+/// ¿Ya se completó el tutorial de primer inicio?
+pub fn wizard_done() -> bool {
+    load().get("tutorial").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn save_wizard_done() {
+    set("tutorial", "1");
+}
+
+pub fn get(k: &str) -> Option<String> {
+    load().get(k).cloned().filter(|v| !v.is_empty())
+}
+
+static DISCORD_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Discord Rich Presence (apagado por defecto).
+pub fn discord() -> bool {
+    let v = load().get("discord").map(|v| v == "1").unwrap_or(false);
+    DISCORD_ON.store(v as u8, std::sync::atomic::Ordering::Relaxed);
+    v
+}
+
+/// Versión sin leer el disco (se llama en cada refresco de la interfaz).
+pub fn discord_cached() -> bool {
+    match DISCORD_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => discord(),
+        v => v == 1,
+    }
+}
+
+pub fn save_discord(v: bool) {
+    set("discord", if v { "1" } else { "0" });
+    DISCORD_ON.store(v as u8, std::sync::atomic::Ordering::Relaxed);
+}

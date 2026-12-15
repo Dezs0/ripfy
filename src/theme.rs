@@ -63,24 +63,52 @@ fn brushes() -> (HBRUSH, HBRUSH) {
     (BG_BRUSH.load(Ordering::Relaxed) as HBRUSH, EDIT_BRUSH.load(Ordering::Relaxed) as HBRUSH)
 }
 
-/// Menús (bandeja) oscuros: API no documentada de uxtheme (ordinal 135), presente en Win10 1903+.
-fn set_app_mode(dark: bool) {
+/// Funciones no documentadas de uxtheme.dll (por ordinal), las mismas que usan Explorer,
+/// Notepad++ y otros para el modo oscuro Win32 (Windows 10 1809+).
+fn ux(ordinal: usize) -> Option<usize> {
     unsafe {
         let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
         if lib.is_null() {
-            return;
+            return None;
         }
-        let f = GetProcAddress(lib, 135 as *const i8);
-        if !f.is_null() {
+        let f = GetProcAddress(lib, ordinal as *const i8);
+        if f.is_null() { None } else { Some(f as usize) }
+    }
+}
+
+fn set_app_mode(dark: bool) {
+    unsafe {
+        if let Some(f) = ux(135) {
+            // SetPreferredAppMode (1903+): 1 = AllowDark, 3 = ForceLight
             let f: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            f(if dark { 2 } else { 3 }); // 2 = ForceDark, 3 = ForceLight
+            f(if dark { 1 } else { 3 });
         }
-        let flush = GetProcAddress(lib, 136 as *const i8);
-        if !flush.is_null() {
-            let flush: extern "system" fn() = std::mem::transmute(flush);
-            flush();
+        if let Some(f) = ux(104) {
+            // RefreshImmersiveColorPolicyState
+            let f: extern "system" fn() = std::mem::transmute(f);
+            f();
+        }
+        if let Some(f) = ux(136) {
+            // FlushMenuThemes
+            let f: extern "system" fn() = std::mem::transmute(f);
+            f();
         }
     }
+}
+
+fn allow_dark(h: HWND, dark: bool) {
+    unsafe {
+        if let Some(f) = ux(133) {
+            // AllowDarkModeForWindow
+            let f: extern "system" fn(HWND, BOOL) -> BOOL = std::mem::transmute(f);
+            f(h, dark as BOOL);
+        }
+    }
+}
+
+/// Llamar antes de crear ventanas.
+pub fn init(dark: bool) {
+    set_app_mode(dark);
 }
 
 fn class_of(h: HWND) -> String {
@@ -89,40 +117,48 @@ fn class_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+fn set_theme(h: HWND, name: Option<&str>) {
+    let w = name.map(wide);
+    unsafe {
+        SetWindowTheme(h, w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()), std::ptr::null());
+    }
+}
+
 unsafe extern "system" fn theme_child(h: HWND, l: LPARAM) -> BOOL {
+    use winapi::um::winuser::{GWL_STYLE, GetWindowLongW, WM_THEMECHANGED};
     let dark = l != 0;
     let class = class_of(h);
-    let theme = match (dark, class.as_str()) {
-        (false, _) => Some(""), // vuelve al tema por defecto
-        (true, "SysListView32") => Some("DarkMode_Explorer"),
-        (true, "Edit") => Some("DarkMode_CFD"),
-        (true, "Button") => Some("DarkMode_Explorer"),
-        _ => None,
-    };
-    if let Some(t) = theme {
-        let w = wide(t);
-        unsafe {
-            if t.is_empty() {
-                SetWindowTheme(h, std::ptr::null(), std::ptr::null());
+    allow_dark(h, dark);
+    match class.as_str() {
+        "Button" => {
+            let kind = unsafe { GetWindowLongW(h, GWL_STYLE) } & 0xF;
+            if dark && (kind == 2 || kind == 3) {
+                // Casillas sin tema, para que el texto use el color claro de WM_CTLCOLORSTATIC.
+                let e = wide("");
+                unsafe { SetWindowTheme(h, e.as_ptr(), e.as_ptr()) };
+            } else if dark {
+                set_theme(h, Some("DarkMode_Explorer"));
             } else {
-                SetWindowTheme(h, w.as_ptr(), std::ptr::null());
+                set_theme(h, Some("Explorer"));
             }
         }
-    }
-    if class == "SysListView32" {
-        list_colors(h);
-    }
-    if class == "Button" && dark {
-        // Casillas: sin tema para que respeten el color de texto oscuro.
-        const BM_GETCHECK_STYLE_MASK: i32 = 0xF;
-        let style = unsafe { winapi::um::winuser::GetWindowLongW(h, winapi::um::winuser::GWL_STYLE) };
-        let kind = style & BM_GETCHECK_STYLE_MASK;
-        if kind == 2 || kind == 3 {
-            // BS_CHECKBOX / BS_AUTOCHECKBOX
-            let e = wide("");
-            unsafe { SetWindowTheme(h, e.as_ptr(), e.as_ptr()) };
+        "SysListView32" => {
+            set_theme(h, Some(if dark { "DarkMode_Explorer" } else { "Explorer" }));
+            const LVM_GETHEADER: UINT = 0x101F;
+            let header = unsafe { SendMessageW(h, LVM_GETHEADER, 0, 0) } as HWND;
+            if !header.is_null() {
+                allow_dark(header, dark);
+                set_theme(header, Some(if dark { "DarkMode_ItemsView" } else { "ItemsView" }));
+                unsafe { SendMessageW(header, WM_THEMECHANGED, 0, 0) };
+            }
+            list_colors(h);
         }
+        "SysHeader32" => set_theme(h, Some(if dark { "DarkMode_ItemsView" } else { "ItemsView" })),
+        "Edit" => set_theme(h, Some(if dark { "DarkMode_CFD" } else { "CFD" })),
+        "ScrollBar" | "msctls_trackbar32" => set_theme(h, Some(if dark { "DarkMode_Explorer" } else { "Explorer" })),
+        _ => {}
     }
+    unsafe { SendMessageW(h, WM_THEMECHANGED, 0, 0) };
     TRUE
 }
 
@@ -143,16 +179,24 @@ pub fn list_colors(h: HWND) {
 
 /// Aplica (o quita) el modo oscuro a la ventana y todos sus controles.
 pub fn apply(hwnd: HWND, dark: bool) {
+    use winapi::um::winuser::{
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCACTIVATE,
+    };
     DARK.store(dark, Ordering::Relaxed);
     let _ = brushes();
     set_app_mode(dark);
+    allow_dark(hwnd, dark);
     unsafe {
         let v: BOOL = if dark { 1 } else { 0 };
-        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (19 en Win10 antiguos)
-        if DwmSetWindowAttribute(hwnd, 20, &v as *const _ as *const _, 4) != 0 {
-            DwmSetWindowAttribute(hwnd, 19, &v as *const _ as *const _, 4);
-        }
+        // Barra de título: 20 (Win10 20H1+ y Win11) y 19 (Win10 1809-1909).
+        DwmSetWindowAttribute(hwnd, 20, &v as *const _ as *const _, 4);
+        DwmSetWindowAttribute(hwnd, 19, &v as *const _ as *const _, 4);
         EnumChildWindows(hwnd, Some(theme_child), dark as LPARAM);
+        // Forzar el repintado del marco (si no, Win10 no cambia la barra hasta reactivar).
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        let active = winapi::um::winuser::GetForegroundWindow() == hwnd;
+        SendMessageW(hwnd, WM_NCACTIVATE, (!active) as WPARAM, 0);
+        SendMessageW(hwnd, WM_NCACTIVATE, active as WPARAM, 0);
         RedrawWindow(
             hwnd,
             std::ptr::null(),

@@ -61,19 +61,69 @@ pub fn set_oauth_token(t: String) {
 
 // ------------------------------------------------------------------ metadatos de canciones
 
-/// Caché en memoria de canciones ya vistas (uri -> item), para no repetir peticiones.
+/// Caché de canciones ya vistas (uri -> item), en memoria y en disco
+/// (%LOCALAPPDATA%\\ripfy\\canciones.tsv), para que "Me gusta" y las playlists carguen al instante.
 static TRACK_CACHE: Mutex<Option<HashMap<String, Item>>> = Mutex::new(None);
 
+fn cache_file() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::data_dir)
+        .join("ripfy")
+        .join("canciones.tsv")
+}
+
+fn with_cache<R>(f: impl FnOnce(&mut HashMap<String, Item>) -> R) -> Option<R> {
+    let mut g = TRACK_CACHE.lock().ok()?;
+    if g.is_none() {
+        let mut m = HashMap::new();
+        if let Ok(t) = std::fs::read_to_string(cache_file()) {
+            for l in t.lines() {
+                let mut p = l.split('\t');
+                if let (Some(u), Some(n), Some(a), Some(d)) = (p.next(), p.next(), p.next(), p.next()) {
+                    m.insert(
+                        u.to_string(),
+                        Item {
+                            kind: Kind::Track,
+                            uri: u.to_string(),
+                            name: n.to_string(),
+                            sub: a.to_string(),
+                            duration_ms: d.parse().unwrap_or(0),
+                        },
+                    );
+                }
+            }
+        }
+        *g = Some(m);
+    }
+    g.as_mut().map(f)
+}
+
 fn cache_get(uri: &str) -> Option<Item> {
-    TRACK_CACHE.lock().ok()?.as_ref()?.get(uri).cloned()
+    with_cache(|m| m.get(uri).cloned()).flatten()
 }
 
 fn cache_put(items: &[Item]) {
-    if let Ok(mut g) = TRACK_CACHE.lock() {
-        let m = g.get_or_insert_with(HashMap::new);
+    if items.is_empty() {
+        return;
+    }
+    with_cache(|m| {
         for i in items {
             m.insert(i.uri.clone(), i.clone());
         }
+    });
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let txt: String = items
+        .iter()
+        .map(|i| format!("{}\t{}\t{}\t{}\n", i.uri, clean(&i.name), clean(&i.sub), i.duration_ms))
+        .collect();
+    let path = cache_file();
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(txt.as_bytes());
     }
 }
 
@@ -87,40 +137,52 @@ fn proto_item(uri: &str, t: &TrackProto) -> Item {
     }
 }
 
-/// Pide los datos de muchas canciones en lotes de 100 (una petición por lote).
-async fn batch_tracks(session: &Session, uris: &[String]) -> HashMap<String, Item> {
-    let mut out = HashMap::new();
-    for chunk in uris.chunks(100) {
-        let req = BatchedEntityRequest {
-            entity_request: chunk
-                .iter()
-                .map(|u| EntityRequest {
-                    entity_uri: u.clone(),
-                    query: vec![ExtensionQuery {
-                        extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
-                        ..Default::default()
-                    }],
+async fn batch_one(session: &Session, chunk: &[String]) -> Vec<Item> {
+    let req = BatchedEntityRequest {
+        entity_request: chunk
+            .iter()
+            .map(|u| EntityRequest {
+                entity_uri: u.clone(),
+                query: vec![ExtensionQuery {
+                    extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
                     ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        match session.spclient().get_extended_metadata(req).await {
-            Ok(res) => {
-                for arr in &res.extended_metadata {
-                    for d in &arr.extension_data {
-                        if let Some(any) = d.extension_data.as_ref() {
-                            if let Ok(t) = TrackProto::parse_from_bytes(&any.value) {
-                                out.insert(d.entity_uri.clone(), proto_item(&d.entity_uri, &t));
-                            }
+                }],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    match session.spclient().get_extended_metadata(req).await {
+        Ok(res) => {
+            for arr in &res.extended_metadata {
+                for d in &arr.extension_data {
+                    if let Some(any) = d.extension_data.as_ref() {
+                        if let Ok(t) = TrackProto::parse_from_bytes(&any.value) {
+                            out.push(proto_item(&d.entity_uri, &t));
                         }
                     }
                 }
             }
-            Err(e) => warn!("metadatos por lote: {e}"),
         }
+        Err(e) => warn!("metadatos por lote: {e}"),
     }
     out
+}
+
+/// Pide los datos de muchas canciones en lotes de 100, 4 lotes a la vez.
+async fn batch_tracks(session: &Session, uris: &[String]) -> HashMap<String, Item> {
+    use futures_util::StreamExt;
+    let chunks: Vec<Vec<String>> = uris.chunks(100).map(|c| c.to_vec()).collect();
+    let results: Vec<Vec<Item>> = futures_util::stream::iter(chunks)
+        .map(|c| {
+            let s = session.clone();
+            async move { batch_one(&s, &c).await }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    results.into_iter().flatten().map(|i| (i.uri.clone(), i)).collect()
 }
 
 /// Convierte una lista de URIs de canciones en items, manteniendo el orden.
