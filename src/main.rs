@@ -695,7 +695,7 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
     ui.list.insert_column("Artista / autor");
     ui.list.insert_column("Duración");
     ui.list.set_headers_enabled(true);
-    Label::builder().text("Conectando...").parent(p).build(&mut ui.lbl_now)?;
+    Label::builder().text("Nada sonando").parent(p).build(&mut ui.lbl_now)?;
     Button::builder().text("|<").parent(p).build(&mut ui.btn_prev)?;
     Button::builder().text("Play").parent(p).build(&mut ui.btn_play)?;
     Button::builder().text(">|").parent(p).build(&mut ui.btn_next)?;
