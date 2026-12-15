@@ -6,6 +6,15 @@
 
 mod api;
 mod log_file;
+mod settings;
+
+static RECONNECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show_window(w: &nwg::Window) {
+    w.set_visible(true);
+    w.restore();
+    w.set_focus();
+}
 
 use std::{
     cell::RefCell,
@@ -132,6 +141,7 @@ fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, Str
             .build()
             .map_err(|e| format!("OAuth: {e}"))?;
             let tok = client.get_access_token().map_err(|e| format!("OAuth: {e}"))?;
+            api::set_oauth_token(tok.access_token.clone());
             info!("OAuth: token obtenido");
             (Credentials::with_access_token(tok.access_token), false)
         }
@@ -206,6 +216,16 @@ struct Ui {
     status: nwg::StatusBar,
     notice: nwg::Notice,
     timer: nwg::AnimationTimer,
+    embed: nwg::EmbedResource,
+    icon: nwg::Icon,
+    tray: nwg::TrayNotification,
+    tray_menu: nwg::Menu,
+    tm_show: nwg::MenuItem,
+    tm_play: nwg::MenuItem,
+    tm_next: nwg::MenuItem,
+    tm_to_tray: nwg::MenuItem,
+    tm_sep: nwg::MenuSeparator,
+    tm_quit: nwg::MenuItem,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -234,6 +254,8 @@ struct App {
     pos_at: Instant,
     repeat: Repeat,
     rng: u64,
+    loaded: bool,
+    close_to_tray: bool,
 }
 
 impl App {
@@ -253,7 +275,27 @@ impl App {
     }
 
     fn session(&self) -> Option<Session> {
-        self.engine.as_ref().map(|e| e.session.clone())
+        let e = self.engine.as_ref()?;
+        if e.session.is_invalid() {
+            self.reconnect();
+            return None;
+        }
+        Some(e.session.clone())
+    }
+
+    /// Si Spotify cerró la conexión, se vuelve a conectar con la sesión guardada.
+    fn reconnect(&self) {
+        if self.reconnecting_flag() {
+            return;
+        }
+        self.status("Se perdió la conexión con Spotify. Reconectando...");
+        log::warn!("sesión inválida: reconectando");
+        RECONNECTING.store(true, std::sync::atomic::Ordering::SeqCst);
+        start_engine(self.rt.clone(), self.bus.clone(), false);
+    }
+
+    fn reconnecting_flag(&self) -> bool {
+        RECONNECTING.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn spawn_load<F, Fut>(&self, title: String, root: bool, f: F)
@@ -359,6 +401,9 @@ impl App {
     }
 
     fn play_index(&mut self, i: usize) {
+        if self.session().is_none() {
+            return;
+        }
         let Some(e) = &self.engine else { return };
         let Some(t) = self.queue.get(i) else { return };
         self.qidx = i;
@@ -423,7 +468,10 @@ impl App {
 
     fn prev(&mut self) {
         let Some(e) = &self.engine else { return };
-        if self.position() > 3000 || self.queue.is_empty() {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.position() > 3000 && self.loaded {
             e.player.seek(0);
         } else {
             let j = if self.qidx == 0 { self.queue.len() - 1 } else { self.qidx - 1 };
@@ -432,6 +480,9 @@ impl App {
     }
 
     fn seek_rel(&mut self, d: i64) {
+        if !self.loaded {
+            return;
+        }
         let Some(e) = &self.engine else { return };
         let p = (self.position() as i64 + d).max(0) as u32;
         e.player.seek(p);
@@ -500,6 +551,8 @@ impl App {
             _ => "Nada sonando".into(),
         };
         self.ui.lbl_now.set_text(&txt);
+        let tip: String = txt.chars().take(120).collect();
+        self.ui.tray.set_tip(&tip);
         self.ui.btn_play.set_text(if self.playing { "Pausa" } else { "Play" });
     }
 
@@ -510,11 +563,25 @@ impl App {
                     let v = e.mixer.volume() as u32 * 100 / u16::MAX as u32;
                     self.ui.vol.set_pos(v as usize);
                     self.ui.lbl_vol.set_text(&format!("Vol {v}%"));
+                    RECONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    let had = self.engine.take();
+                    if let Some(old) = &had {
+                        old.player.stop();
+                    }
                     self.engine = Some(e);
+                    self.loaded = false;
+                    self.playing = false;
+                    self.ui.timer.stop();
                     self.ui.btn_login.set_visible(false);
-                    self.load_library();
+                    if had.is_none() || self.views.is_empty() {
+                        self.load_library();
+                    } else {
+                        self.status("Reconectado");
+                        self.update_now();
+                    }
                 }
                 Msg::LoginFailed(e) => {
+                    RECONNECTING.store(false, std::sync::atomic::Ordering::SeqCst);
                     self.status(&e);
                     self.ui.btn_login.set_visible(true);
                     nwg::modal_error_message(&self.ui.window, "Ripfy", &format!("No se pudo iniciar sesión.\n\n{e}\n\nPulsa \"Iniciar sesión\" para intentarlo otra vez."));
@@ -539,6 +606,7 @@ impl App {
         match ev {
             PlayerEvent::Playing { position_ms, .. } => {
                 self.playing = true;
+                self.loaded = true;
                 self.pos_ms = position_ms;
                 self.pos_at = Instant::now();
                 self.ui.timer.start();
@@ -546,6 +614,7 @@ impl App {
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 self.playing = false;
+                self.loaded = true;
                 self.pos_ms = position_ms;
                 self.ui.timer.stop();
             }
@@ -556,6 +625,7 @@ impl App {
             }
             PlayerEvent::Stopped { .. } => {
                 self.playing = false;
+                self.loaded = false;
                 self.ui.timer.stop();
             }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
@@ -569,6 +639,7 @@ impl App {
                     }
                 }
             }
+            PlayerEvent::SessionDisconnected { .. } => self.reconnect(),
             PlayerEvent::EndOfTrack { .. } => match self.next_index(false) {
                 Some(j) => self.play_index(j),
                 None => {
@@ -713,6 +784,25 @@ fn build_ui(ui: &mut Ui) -> Result<(), nwg::NwgError> {
         .build(&mut ui.vol)?;
     nwg::StatusBar::builder().text("Iniciando...").parent(p).build(&mut ui.status)?;
     nwg::Notice::builder().parent(p).build(&mut ui.notice)?;
+    ui.embed = nwg::EmbedResource::load(None)?;
+    if let Some(i) = ui.embed.icon(1, Some((32, 32))) {
+        ui.icon = i;
+        ui.window.set_icon(Some(&ui.icon));
+    }
+    nwg::TrayNotification::builder()
+        .parent(p)
+        .icon(Some(&ui.icon))
+        .tip(Some("Ripfy"))
+        .visible(true)
+        .build(&mut ui.tray)?;
+    nwg::Menu::builder().popup(true).parent(p).build(&mut ui.tray_menu)?;
+    let m = &ui.tray_menu;
+    nwg::MenuItem::builder().text("Mostrar Ripfy").parent(m).build(&mut ui.tm_show)?;
+    nwg::MenuItem::builder().text("Play / Pausa").parent(m).build(&mut ui.tm_play)?;
+    nwg::MenuItem::builder().text("Siguiente").parent(m).build(&mut ui.tm_next)?;
+    nwg::MenuItem::builder().text("Cerrar con X = minimizar a la bandeja").parent(m).build(&mut ui.tm_to_tray)?;
+    nwg::MenuSeparator::builder().parent(m).build(&mut ui.tm_sep)?;
+    nwg::MenuItem::builder().text("Salir").parent(m).build(&mut ui.tm_quit)?;
     nwg::AnimationTimer::builder()
         .parent(p)
         .interval(Duration::from_secs(1))
@@ -793,6 +883,8 @@ fn main() {
         pos_at: Instant::now(),
         repeat: Repeat::Off,
         rng: seed(),
+        loaded: false,
+        close_to_tray: settings::close_to_tray(),
     }));
     app.borrow().layout();
     register_media_keys(&ui.window);
@@ -804,7 +896,38 @@ fn main() {
         let Ok(mut app) = a.try_borrow_mut() else { return };
         let ui = app.ui.clone();
         match evt {
-            E::OnWindowClose if h == ui.window.handle => nwg::stop_thread_dispatch(),
+            E::OnWindowClose if h == ui.window.handle => {
+                if app.close_to_tray {
+                    if let nwg::EventData::OnWindowClose(c) = data {
+                        c.close(false);
+                    }
+                    ui.window.set_visible(false);
+                } else {
+                    nwg::stop_thread_dispatch();
+                }
+            }
+            E::OnContextMenu if h == ui.tray.handle => {
+                ui.tm_to_tray.set_checked(app.close_to_tray);
+                let (x, y) = nwg::GlobalCursor::position();
+                ui.tray_menu.popup(x, y);
+            }
+            E::OnMousePress(nwg::MousePressEvent::MousePressLeftUp) if h == ui.tray.handle => {
+                show_window(&ui.window)
+            }
+            E::OnMenuItemSelected => {
+                if h == ui.tm_show.handle {
+                    show_window(&ui.window);
+                } else if h == ui.tm_play.handle {
+                    app.toggle();
+                } else if h == ui.tm_next.handle {
+                    app.next();
+                } else if h == ui.tm_to_tray.handle {
+                    app.close_to_tray = !app.close_to_tray;
+                    settings::save_close_to_tray(app.close_to_tray);
+                } else if h == ui.tm_quit.handle {
+                    nwg::stop_thread_dispatch();
+                }
+            }
             E::OnResize | E::OnWindowMaximize if h == ui.window.handle => app.layout(),
             E::OnNotice if h == ui.notice.handle => app.on_messages(),
             E::OnTimerTick if h == ui.timer.handle => app.update_now(),

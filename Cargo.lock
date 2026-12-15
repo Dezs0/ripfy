@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "ripfy"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "embed-resource",
@@ -2204,9 +2204,12 @@ dependencies = [
  "librespot-metadata",
  "librespot-oauth",
  "librespot-playback",
+ "librespot-protocol",
  "log",
  "native-windows-gui",
  "open",
+ "protobuf",
+ "protobuf-json-mapping",
  "serde_json",
  "tokio",
  "winapi",

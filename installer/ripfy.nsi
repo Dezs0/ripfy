@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.2.1"
+  !define VERSION "0.2.2"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ripfy"
 
@@ -13,6 +13,8 @@ InstallDir "$LOCALAPPDATA\Programs\Ripfy"
 InstallDirRegKey HKCU "Software\Ripfy" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+!define MUI_ICON "..\assets\ripfy.ico"
+!define MUI_UNICON "..\assets\ripfy.ico"
 
 !define MUI_FINISHPAGE_RUN "$INSTDIR\ripfy.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Abrir Ripfy"

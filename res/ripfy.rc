@@ -1,2 +1,3 @@
 #define RT_MANIFEST 24
+1 ICON "../assets/ripfy.ico"
 1 RT_MANIFEST "ripfy.manifest"

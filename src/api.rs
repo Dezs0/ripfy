@@ -1,12 +1,25 @@
-//! Acceso a datos: Web API de Spotify con el token de la sesión librespot,
-//! y metadatos internos de librespot como respaldo.
+//! Acceso a datos.
+//!
+//! Biblioteca, listas, álbumes, "Me gusta" y búsqueda de canciones van por la API interna
+//! de Spotify (la que usa la app oficial, vía librespot): no sufre el límite 429 de la Web API
+//! pública. Solo la búsqueda de álbumes/listas usa la Web API, con tiempo límite y sin reintentos.
+
+use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use bytes::Bytes;
 use librespot_core::{session::Session, spotify_uri::SpotifyUri};
-use librespot_metadata::{Metadata, Playlist, Track};
+use librespot_metadata::{Album, Metadata, Playlist, Track, playlist::list::SelectedListContent};
+use librespot_protocol::{
+    context_page::ContextPage,
+    extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
+    extension_kind::ExtensionKind,
+    metadata::Track as TrackProto,
+    playlist4_external::SelectedListContent as SelectedListContentProto,
+};
+use log::{info, warn};
+use protobuf::{EnumOrUnknown, Message};
 use serde_json::Value;
 
-const SCOPES: &str = "playlist-read-private,playlist-read-collaborative,user-library-read,user-read-private";
 const API: &str = "https://api.spotify.com/v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,85 +46,114 @@ pub fn fmt_ms(ms: u32) -> String {
 
 pub type Res<T> = Result<T, String>;
 
-async fn token(session: &Session) -> Res<String> {
-    match session.token_provider().get_token(SCOPES).await {
-        Ok(t) => Ok(t.access_token),
-        Err(e1) => match session.login5().auth_token().await {
-            Ok(t) => Ok(t.access_token),
-            Err(e2) => Err(format!("token: {e1} / {e2}")),
-        },
+fn es<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+/// Token OAuth del último inicio de sesión (sirve para la Web API durante ~1 h).
+static OAUTH_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_oauth_token(t: String) {
+    if let Ok(mut g) = OAUTH_TOKEN.lock() {
+        *g = Some(t);
     }
 }
 
-pub async fn get_json(session: &Session, url: &str) -> Res<Value> {
-    let tok = token(session).await?;
-    let req = http::Request::builder()
-        .method("GET")
-        .uri(url)
-        .header("Authorization", format!("Bearer {tok}"))
-        .header("Accept", "application/json")
-        .body(Bytes::new())
-        .map_err(|e| e.to_string())?;
-    let body = session
-        .http_client()
-        .request_body(req)
-        .await
-        .map_err(|e| format!("{e}"))?;
-    serde_json::from_slice(&body).map_err(|e| e.to_string())
+// ------------------------------------------------------------------ metadatos de canciones
+
+/// Caché en memoria de canciones ya vistas (uri -> item), para no repetir peticiones.
+static TRACK_CACHE: Mutex<Option<HashMap<String, Item>>> = Mutex::new(None);
+
+fn cache_get(uri: &str) -> Option<Item> {
+    TRACK_CACHE.lock().ok()?.as_ref()?.get(uri).cloned()
 }
 
-fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-}
-
-fn artists(v: &Value) -> String {
-    v.get("artists")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.get("name").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-}
-
-fn track_item(t: &Value) -> Option<Item> {
-    let uri = s(t, "uri");
-    if !uri.starts_with("spotify:track:") {
-        return None; // locales, episodios, nulos
+fn cache_put(items: &[Item]) {
+    if let Ok(mut g) = TRACK_CACHE.lock() {
+        let m = g.get_or_insert_with(HashMap::new);
+        for i in items {
+            m.insert(i.uri.clone(), i.clone());
+        }
     }
-    Some(Item {
+}
+
+fn proto_item(uri: &str, t: &TrackProto) -> Item {
+    Item {
         kind: Kind::Track,
-        uri,
-        name: s(t, "name"),
-        sub: artists(t),
-        duration_ms: t.get("duration_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
-    })
+        uri: uri.to_string(),
+        name: t.name().to_string(),
+        sub: t.artist.iter().map(|a| a.name()).collect::<Vec<_>>().join(", "),
+        duration_ms: t.duration().max(0) as u32,
+    }
 }
 
-/// Recorre la paginación `next` de la Web API.
-async fn paged<F>(session: &Session, first: String, max: usize, mut f: F) -> Res<()>
-where
-    F: FnMut(&Value),
-{
-    let mut url = Some(first);
-    let mut n = 0;
-    while let Some(u) = url.take() {
-        let v = get_json(session, &u).await?;
-        if let Some(items) = v.get("items").and_then(Value::as_array) {
-            for it in items {
-                f(it);
+/// Pide los datos de muchas canciones en lotes de 100 (una petición por lote).
+async fn batch_tracks(session: &Session, uris: &[String]) -> HashMap<String, Item> {
+    let mut out = HashMap::new();
+    for chunk in uris.chunks(100) {
+        let req = BatchedEntityRequest {
+            entity_request: chunk
+                .iter()
+                .map(|u| EntityRequest {
+                    entity_uri: u.clone(),
+                    query: vec![ExtensionQuery {
+                        extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        match session.spclient().get_extended_metadata(req).await {
+            Ok(res) => {
+                for arr in &res.extended_metadata {
+                    for d in &arr.extension_data {
+                        if let Some(any) = d.extension_data.as_ref() {
+                            if let Ok(t) = TrackProto::parse_from_bytes(&any.value) {
+                                out.insert(d.entity_uri.clone(), proto_item(&d.entity_uri, &t));
+                            }
+                        }
+                    }
+                }
             }
-            n += items.len();
+            Err(e) => warn!("metadatos por lote: {e}"),
         }
-        if n >= max {
-            break;
-        }
-        url = v.get("next").and_then(Value::as_str).map(str::to_string);
     }
-    Ok(())
+    out
 }
+
+/// Convierte una lista de URIs de canciones en items, manteniendo el orden.
+async fn resolve_tracks(session: &Session, uris: Vec<String>) -> Vec<Item> {
+    let uris: Vec<String> = uris.into_iter().filter(|u| u.starts_with("spotify:track:")).collect();
+    let missing: Vec<String> = uris.iter().filter(|u| cache_get(u).is_none()).cloned().collect();
+    if !missing.is_empty() {
+        let mut got = batch_tracks(session, &missing).await;
+        // Respaldo: una por una para lo que el lote no devolvió.
+        let rest: Vec<String> = missing.iter().filter(|u| !got.contains_key(*u)).cloned().collect();
+        for u in rest.iter().take(300) {
+            if let Ok(su) = SpotifyUri::from_uri(u) {
+                if let Ok(t) = Track::get(session, &su).await {
+                    got.insert(
+                        u.clone(),
+                        Item {
+                            kind: Kind::Track,
+                            uri: u.clone(),
+                            name: t.name.clone(),
+                            sub: t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+                            duration_ms: t.duration.max(0) as u32,
+                        },
+                    );
+                }
+            }
+        }
+        let v: Vec<Item> = got.into_values().collect();
+        cache_put(&v);
+    }
+    uris.iter().filter_map(|u| cache_get(u)).collect()
+}
+
+// ------------------------------------------------------------------ biblioteca
 
 pub async fn library(session: &Session) -> Res<Vec<Item>> {
     let mut out = vec![Item {
@@ -121,91 +163,101 @@ pub async fn library(session: &Session) -> Res<Vec<Item>> {
         sub: String::new(),
         duration_ms: 0,
     }];
-    paged(session, format!("{API}/me/playlists?limit=50"), 2000, |p| {
-        out.push(Item {
-            kind: Kind::Playlist,
-            uri: s(p, "uri"),
-            name: s(p, "name"),
-            sub: String::new(),
-            duration_ms: 0,
-        });
-    })
-    .await?;
+    let mut from = 0;
+    loop {
+        let bytes = session.spclient().get_rootlist(from, Some(200)).await.map_err(es)?;
+        let proto = SelectedListContentProto::parse_from_bytes(&bytes).map_err(es)?;
+        let list = SelectedListContent::try_from(&proto).map_err(es)?;
+        let items = &list.contents.items;
+        let metas = &list.contents.meta_items;
+        for (i, it) in items.iter().enumerate() {
+            if let SpotifyUri::Playlist { .. } = it.id {
+                let name = metas.get(i).map(|m| m.attributes.name.clone()).unwrap_or_default();
+                let owner = metas.get(i).map(|m| m.owner_username.clone()).unwrap_or_default();
+                let sub = if owner.is_empty() || owner == session.username() { String::new() } else { owner };
+                out.push(Item {
+                    kind: Kind::Playlist,
+                    uri: it.id.to_uri().unwrap_or_default(),
+                    name: if name.is_empty() { "(sin nombre)".into() } else { name },
+                    sub,
+                    duration_ms: 0,
+                });
+            }
+        }
+        from += items.len();
+        if items.is_empty() || from >= list.length.max(0) as usize {
+            break;
+        }
+    }
+    info!("biblioteca: {} listas", out.len() - 1);
     Ok(out)
+}
+
+/// URIs de canciones de un "contexto" (Me gusta, búsqueda...), siguiendo sus páginas.
+async fn context_uris(session: &Session, uri: &str, max: usize) -> Res<Vec<String>> {
+    let ctx = session.spclient().get_context(uri).await.map_err(es)?;
+    let mut uris = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    for p in &ctx.pages {
+        if p.tracks.is_empty() {
+            if let Some(u) = p.page_url.clone().or(p.next_page_url.clone()) {
+                pending.push(u);
+            }
+        } else {
+            uris.extend(p.tracks.iter().filter_map(|t| t.uri.clone()));
+            if let Some(u) = p.next_page_url.clone() {
+                pending.push(u);
+            }
+        }
+    }
+    while let Some(u) = pending.pop() {
+        if uris.len() >= max {
+            break;
+        }
+        let bytes = session.spclient().get_next_page(&u).await.map_err(es)?;
+        let txt = String::from_utf8_lossy(&bytes);
+        let page: ContextPage = protobuf_json_mapping::parse_from_str_with_options(
+            &txt,
+            &protobuf_json_mapping::ParseOptions { ignore_unknown_fields: true, ..Default::default() },
+        )
+        .map_err(es)?;
+        uris.extend(page.tracks.iter().filter_map(|t| t.uri.clone()));
+        if let Some(n) = page.next_page_url.clone() {
+            pending.push(n);
+        }
+    }
+    uris.truncate(max);
+    Ok(uris)
 }
 
 pub async fn liked(session: &Session) -> Res<Vec<Item>> {
-    let mut out = Vec::new();
-    paged(session, format!("{API}/me/tracks?limit=50"), 10000, |it| {
-        if let Some(t) = it.get("track").and_then(track_item) {
-            out.push(t);
-        }
-    })
-    .await?;
-    Ok(out)
-}
-
-fn id_of(uri: &str) -> &str {
-    uri.rsplit(':').next().unwrap_or(uri)
+    let uri = format!("spotify:user:{}:collection", session.username());
+    let uris = context_uris(session, &uri, 20_000).await?;
+    Ok(resolve_tracks(session, uris).await)
 }
 
 pub async fn playlist(session: &Session, uri: &str) -> Res<Vec<Item>> {
-    let id = id_of(uri);
-    let mut out = Vec::new();
-    let url = format!("{API}/playlists/{id}/items?limit=100&additional_types=track");
-    let r = paged(session, url, 10000, |it| {
-        // Nuevo formato ("item") y antiguo ("track").
-        let t = it.get("item").or_else(|| it.get("track"));
-        if let Some(t) = t.and_then(track_item) {
-            out.push(t);
-        }
-    })
-    .await;
-    if r.is_ok() && !out.is_empty() {
-        return Ok(out);
-    }
-    // Respaldo: metadatos internos (más lento, pero no depende de la Web API).
-    playlist_meta(session, uri).await
-}
-
-async fn playlist_meta(session: &Session, uri: &str) -> Res<Vec<Item>> {
-    let puri = SpotifyUri::from_uri(uri).map_err(|e| e.to_string())?;
-    let pl = Playlist::get(session, &puri).await.map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    for tid in pl.tracks() {
-        if !matches!(tid, SpotifyUri::Track { .. }) {
-            continue;
-        }
-        if let Ok(t) = Track::get(session, tid).await {
-            out.push(Item {
-                kind: Kind::Track,
-                uri: tid.to_uri().unwrap_or_default(),
-                name: t.name.clone(),
-                sub: t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
-                duration_ms: t.duration.max(0) as u32,
-            });
-        }
-    }
-    Ok(out)
+    let puri = SpotifyUri::from_uri(uri).map_err(es)?;
+    let pl = Playlist::get(session, &puri).await.map_err(es)?;
+    let uris: Vec<String> = pl.tracks().filter_map(|u| u.to_uri().ok()).collect();
+    Ok(resolve_tracks(session, uris).await)
 }
 
 pub async fn album(session: &Session, uri: &str) -> Res<Vec<Item>> {
-    let id = id_of(uri);
-    let mut out = Vec::new();
-    paged(session, format!("{API}/albums/{id}/tracks?limit=50"), 1000, |t| {
-        if let Some(t) = track_item(t) {
-            out.push(t);
-        }
-    })
-    .await?;
-    Ok(out)
+    let auri = SpotifyUri::from_uri(uri).map_err(es)?;
+    let al = Album::get(session, &auri).await.map_err(es)?;
+    let uris: Vec<String> = al.tracks().filter_map(|u| u.to_uri().ok()).collect();
+    Ok(resolve_tracks(session, uris).await)
 }
 
-fn enc(q: &str) -> String {
+// ------------------------------------------------------------------ búsqueda
+
+fn enc(q: &str, space_plus: bool) -> String {
     let mut o = String::new();
     for b in q.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b' ' if space_plus => o.push('+'),
             _ => o.push_str(&format!("%{b:02X}")),
         }
     }
@@ -213,72 +265,109 @@ fn enc(q: &str) -> String {
 }
 
 pub async fn search(session: &Session, q: &str) -> Res<Vec<Item>> {
-    let url = format!(
-        "{API}/search?q={}&type=track,album,playlist&limit=10",
-        enc(q)
-    );
-    let v = get_json(session, &url).await?;
-    let mut out = Vec::new();
-    let arr = |k: &str| {
-        v.get(k)
-            .and_then(|x| x.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+    // Canciones: contexto de búsqueda interno (sin límite 429).
+    let ctx_uri = format!("spotify:search:{}", enc(q, true));
+    let mut out = match context_uris(session, &ctx_uri, 50).await {
+        Ok(uris) => resolve_tracks(session, uris).await,
+        Err(e) => {
+            warn!("búsqueda interna: {e}");
+            Vec::new()
+        }
     };
+    // Álbumes y listas: Web API, como extra (si Spotify la limita, se omite).
+    match tokio::time::timeout(Duration::from_secs(8), web_search(session, q)).await {
+        Ok(Ok(mut extra)) => {
+            if out.is_empty() {
+                // Si la búsqueda interna falló, la Web API también trae canciones.
+                out.append(&mut extra);
+            } else {
+                out.extend(extra.into_iter().filter(|i| i.kind != Kind::Track));
+            }
+        }
+        Ok(Err(e)) => warn!("búsqueda Web API: {e}"),
+        Err(_) => warn!("búsqueda Web API: sin respuesta en 8 s (límite de Spotify)"),
+    }
+    if out.is_empty() {
+        return Err("Spotify no devolvió resultados (o está limitando las búsquedas). Prueba en un momento.".into());
+    }
+    Ok(out)
+}
+
+async fn web_token(session: &Session) -> Res<String> {
+    if let Some(t) = OAUTH_TOKEN.lock().ok().and_then(|g| g.clone()) {
+        return Ok(t);
+    }
+    session.login5().auth_token().await.map(|t| t.access_token).map_err(es)
+}
+
+async fn get_json(session: &Session, url: &str) -> Res<Value> {
+    let tok = web_token(session).await?;
+    let req = http::Request::builder()
+        .method("GET")
+        .uri(url)
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Accept", "application/json")
+        .body(Bytes::new())
+        .map_err(es)?;
+    let body = session.http_client().request_body(req).await.map_err(es)?;
+    serde_json::from_slice(&body).map_err(es)
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn artists(v: &Value) -> String {
+    v.get("artists")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default()
+}
+
+async fn web_search(session: &Session, q: &str) -> Res<Vec<Item>> {
+    let url = format!("{API}/search?q={}&type=track,album,playlist&limit=10", enc(q, false));
+    let v = get_json(session, &url).await?;
+    let arr = |k: &str| {
+        v.get(k).and_then(|x| x.get("items")).and_then(Value::as_array).cloned().unwrap_or_default()
+    };
+    let mut out = Vec::new();
     for t in arr("tracks") {
-        if let Some(t) = track_item(&t) {
-            out.push(t);
+        let uri = s(&t, "uri");
+        if uri.starts_with("spotify:track:") {
+            out.push(Item {
+                kind: Kind::Track,
+                uri,
+                name: s(&t, "name"),
+                sub: artists(&t),
+                duration_ms: t.get("duration_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
+            });
         }
     }
-    for a in arr("albums") {
-        if a.is_null() {
-            continue;
-        }
-        out.push(Item {
-            kind: Kind::Album,
-            uri: s(&a, "uri"),
-            name: s(&a, "name"),
-            sub: artists(&a),
-            duration_ms: 0,
-        });
+    for a in arr("albums").iter().filter(|a| !a.is_null()) {
+        out.push(Item { kind: Kind::Album, uri: s(a, "uri"), name: s(a, "name"), sub: artists(a), duration_ms: 0 });
     }
-    for p in arr("playlists") {
-        if p.is_null() {
-            continue;
-        }
+    for p in arr("playlists").iter().filter(|p| !p.is_null()) {
         out.push(Item {
             kind: Kind::Playlist,
-            uri: s(&p, "uri"),
-            name: s(&p, "name"),
-            sub: p
-                .get("owner")
-                .map(|o| s(o, "display_name"))
-                .unwrap_or_default(),
+            uri: s(p, "uri"),
+            name: s(p, "name"),
+            sub: p.get("owner").map(|o| s(o, "display_name")).unwrap_or_default(),
             duration_ms: 0,
         });
     }
     Ok(out)
 }
 
+// ------------------------------------------------------------------ portada
+
 /// Descarga la portada (solo cuando el usuario la pide) y la abre con el visor del sistema.
 pub async fn cover(session: &Session, track_uri: &str) -> Res<()> {
-    let uri = SpotifyUri::from_uri(track_uri).map_err(|e| e.to_string())?;
-    let t = Track::get(session, &uri).await.map_err(|e| e.to_string())?;
-    let img = t
-        .album
-        .covers
-        .iter()
-        .max_by_key(|i| i.width)
-        .ok_or("sin portada")?
-        .clone();
-    let data = session
-        .spclient()
-        .get_image(&img.id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let uri = SpotifyUri::from_uri(track_uri).map_err(es)?;
+    let t = Track::get(session, &uri).await.map_err(es)?;
+    let img = t.album.covers.iter().max_by_key(|i| i.width).ok_or("sin portada")?.clone();
+    let data = session.spclient().get_image(&img.id).await.map_err(es)?;
     let path = std::env::temp_dir().join("ripfy_portada.jpg");
-    std::fs::write(&path, &data).map_err(|e| e.to_string())?;
-    open::that_detached(&path).map_err(|e| e.to_string())?;
+    std::fs::write(&path, &data).map_err(es)?;
+    open::that_detached(&path).map_err(es)?;
     Ok(())
 }

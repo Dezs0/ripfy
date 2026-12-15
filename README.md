@@ -1,3 +1,5 @@
+<img src="assets/ripfy-256.png" width="96" alt="Ripfy">
+
 # Ripfy
 
 Cliente de Spotify ultraligero para Windows, en Rust (librespot). Sin colores, sin animaciones, sin letras.
