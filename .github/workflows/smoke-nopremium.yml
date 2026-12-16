@@ -1,0 +1,30 @@
+name: smoke-test-nopremium
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        required: true
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p "Ripfy-NOPREMIUM-Setup-*.exe" -D dl
+      - shell: pwsh
+        run: |
+          $setup = Get-ChildItem dl\Ripfy-NOPREMIUM-Setup-*.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\Ripfy NOPREMIUM\ripfy-nopremium.exe"
+          if (!(Test-Path $exe)) { throw "no se instaló" }
+          Get-Process cmd,WindowsTerminal,pwsh -ErrorAction SilentlyContinue | Out-Null
+          Start-Process $exe
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("nopremium.png")
+          Get-Process msedge -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum | ForEach-Object { "Edge RAM total MB: " + [int]($_.Sum/1MB) + " procesos: " + $_.Count }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: capturas, path: "*.png" }
