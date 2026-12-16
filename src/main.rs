@@ -67,6 +67,18 @@ pub fn data_dir() -> PathBuf {
 
 // ---------------------------------------------------------------- mensajes entre hilos
 
+/// Salida de audio vacía (cuando suena Soloist o no hay dispositivo).
+struct NullSink;
+impl audio_backend::Sink for NullSink {
+    fn write(
+        &mut self,
+        _p: librespot_playback::decoder::AudioPacket,
+        _c: &mut librespot_playback::convert::Converter,
+    ) -> audio_backend::SinkResult<()> {
+        Ok(())
+    }
+}
+
 struct Engine {
     session: Session,
     player: Arc<Player>,
@@ -158,8 +170,13 @@ fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, Str
     bus.send(Msg::Status("Conectando con Spotify...".into()));
     // Session::new necesita estar dentro del runtime de tokio (usa Handle::current()).
     let session = rt.block_on(async { Session::new(session_config, Some(cache.clone())) });
+    const NEED_PREMIUM: &str = "Ripfy necesita una cuenta de Spotify Premium. Spotify no deja reproducir desde programas externos con cuentas gratuitas (tampoco con su propio reproductor oficial para desarrolladores).";
     if let Err(e) = rt.block_on(session.connect(creds, true)) {
         let _ = std::fs::remove_file(&cred_file);
+        let es = e.to_string();
+        if es.to_lowercase().contains("premium") {
+            return Err(NEED_PREMIUM.into());
+        }
         return Err(if from_cache {
             format!("La sesión guardada ya no es válida ({e}). Pulsa \"Iniciar sesión\".")
         } else {
@@ -167,6 +184,14 @@ fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, Str
         });
     }
     info!("Conectado como {}", session.username());
+    if let Some(t) = session.get_user_attribute("type") {
+        info!("tipo de cuenta: {t}");
+        if !t.eq_ignore_ascii_case("premium") {
+            session.shutdown();
+            let _ = std::fs::remove_file(&cred_file);
+            return Err(NEED_PREMIUM.into());
+        }
+    }
 
     let mixer_fn = mixer::find(Some("softvol")).ok_or("sin mezclador")?;
     let mixer = mixer_fn(MixerConfig::default()).map_err(|e| format!("mezclador: {e}"))?;
@@ -180,11 +205,23 @@ fn build_engine(rt: &Handle, bus: &Bus, force_login: bool) -> Result<Engine, Str
         ..Default::default()
     };
     let backend = audio_backend::find(None).ok_or("sin salida de audio")?;
+    // Con el reproductor oficial (Soloist) configurado, librespot no abre la tarjeta de sonido.
+    let use_device = settings::soloist_key().is_none();
     let player = {
         let _g = rt.enter();
         // F32: es el formato nativo de WASAPI en modo compartido (evita conversiones y fallos).
         Player::new(player_config, session.clone(), mixer.get_soft_volume(), move || {
-            backend(None, AudioFormat::F32)
+            if !use_device {
+                return Box::new(NullSink) as Box<dyn audio_backend::Sink>;
+            }
+            // Si no hay salida de audio utilizable, no se cae: sigue sin sonido y lo registra.
+            match std::panic::catch_unwind(|| backend(None, AudioFormat::F32)) {
+                Ok(s) => s,
+                Err(_) => {
+                    error!("no se pudo abrir la salida de audio de Windows");
+                    Box::new(NullSink)
+                }
+            }
         })
     };
 
@@ -1494,7 +1531,7 @@ fn main() {
     register_media_keys(&ui.window);
 
     let a = app.clone();
-    let on_evt: Rc<dyn Fn(nwg::Event, nwg::EventData, nwg::ControlHandle)> = Rc::new(move |evt, data, h| {
+    let on_evt_inner: Rc<dyn Fn(nwg::Event, &nwg::EventData, nwg::ControlHandle)> = Rc::new(move |evt, data, h| {
         use nwg::Event as E;
         // Algunas llamadas de Win32 disparan eventos de forma reentrante: se ignoran.
         let Ok(mut app) = a.try_borrow_mut() else { return };
@@ -1600,9 +1637,17 @@ fn main() {
         }
         let alert = app.alert.take();
         drop(app);
+        let _ = &data;
         if let Some((msg, in_wizard)) = alert {
             let parent = if in_wizard { &ui.sw } else { &ui.window };
             nwg::modal_info_message(parent, "Ripfy", &msg);
+        }
+    });
+    // Un pánico dentro de un callback de Win32 aborta el proceso: se atrapa y se registra.
+    let on_evt: Rc<dyn Fn(nwg::Event, nwg::EventData, nwg::ControlHandle)> = Rc::new(move |e, d, h| {
+        let f = on_evt_inner.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(e, &d, h))).is_err() {
+            error!("error interno en la interfaz (atrapado)");
         }
     });
     let f1 = on_evt.clone();
@@ -1612,7 +1657,7 @@ fn main() {
 
     let a = app.clone();
     let raw = nwg::bind_raw_event_handler(&ui.window.handle, 0x10001, move |hwnd, msg, w, l| {
-        if let Some(r) = theme::on_msg(hwnd, msg, w, l) {
+        if let Some(r) = std::panic::catch_unwind(|| theme::on_msg(hwnd, msg, w, l)).unwrap_or(None) {
             return Some(r);
         }
         if msg == winapi::um::winuser::WM_HOTKEY {
@@ -1636,7 +1681,7 @@ fn main() {
         theme::apply(h, settings::dark());
     }
     let raw2 = nwg::bind_raw_event_handler(&ui.sw.handle, 0x10002, move |hwnd, msg, w, l| {
-        theme::on_msg(hwnd, msg, w, l)
+        std::panic::catch_unwind(|| theme::on_msg(hwnd, msg, w, l)).unwrap_or(None)
     });
     if settings::discord() {
         discord::start(discord_app_id());
